@@ -2203,3 +2203,7 @@ body {
 .admin-mgr-score-btn:hover { border-color: var(--primary); color: var(--primary); }
 .admin-mgr-score-btn.selected { border-color: var(--primary); background: var(--primary); color: #fff; }
 .admin-mgr-score-btn input[type=radio] { display: none; }
+
+/* Dashboard รอบ 2026-Q2: ซ่อนคอลัมน์ "สรุป ส่วนที่ 1/2" (ฟอร์มใหม่ไม่มีช่องนี้) */
+.hide-part-summary th:nth-child(9), .hide-part-summary th:nth-child(10),
+.hide-part-summary td:nth-child(9), .hide-part-summary td:nth-child(10) { display: none; }
