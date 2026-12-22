@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Sarabun:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=2026q2-2">
 </head>
 <body>
 
@@ -409,6 +409,11 @@
       <div class="modal-body">
         <div class="modal-grid">
           <div class="form-field">
+            <label class="field-label">รหัสพนักงาน *</label>
+            <input type="text" id="modal-emp-id" class="field-input" placeholder="เช่น FMC-123 / OUTS-074"
+              oninput="const u=document.getElementById('modal-username'); if(!this.readOnly && u && (!u.value || u.dataset.auto)) { u.value=this.value.trim().toLowerCase(); u.dataset.auto='1'; }">
+          </div>
+          <div class="form-field">
             <label class="field-label">ชื่อ–นามสกุล *</label>
             <input type="text" id="modal-name" class="field-input" placeholder="คุณชื่อ นามสกุล">
           </div>
@@ -464,9 +469,13 @@
             <label class="field-label">Username *</label>
             <input type="text" id="modal-username" class="field-input" placeholder="ใช้ login เข้าระบบ">
           </div>
-          <div class="form-field">
+          <div class="form-field" id="modal-password-field">
             <label class="field-label">Password *</label>
             <input type="text" id="modal-password" class="field-input" placeholder="รหัสผ่านเริ่มต้น">
+          </div>
+          <div class="form-field" id="modal-password-note" style="display:none">
+            <label class="field-label">รหัสผ่านเริ่มต้น</label>
+            <div style="font-size:13px;color:var(--text-2);padding:8px 0"><strong>1234</strong> — ระบบบังคับให้เปลี่ยนเมื่อ login ครั้งแรก</div>
           </div>
         </div>
       </div>
@@ -510,7 +519,10 @@
   </div>
 
   <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
-  <script src="app.js"></script>
+  <!-- ชุดคำถามรอบ 2026-Q2 (สร้างอัตโนมัติจาก .docx) — ต้องโหลดก่อน app.js -->
+  <!-- ?v= บังคับ browser โหลดไฟล์ใหม่ทุกครั้งที่อัปเดต — เปลี่ยนเลขเมื่อ push ไฟล์ใหม่ -->
+  <script src="forms-2026-Q2.js?v=2026q2-2"></script>
+  <script src="app.js?v=2026q2-6"></script>
 </body>
 </html>
 
