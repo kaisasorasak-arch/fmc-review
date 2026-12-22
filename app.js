@@ -320,13 +320,117 @@ function getPositionTypeCompetencies(posType) {
 
 // คืนค่า competency list ของพนักงาน — ใช้ per-employee competencies ก่อน, fallback posType constant
 function getEffectiveCompetencies(emp) {
+  // รอบ 2026-Q2: ใช้ชุดคำถามตาม Roster เท่านั้น (ไม่อยู่ใน Roster = ไม่อยู่ในรอบนี้ → null)
+  if (isQ2FormRound()) return getQ2Competencies(emp);
   if (!emp) return null;
   if (emp.competencies && emp.competencies.length > 0) return emp.competencies;
   return getPositionTypeCompetencies(emp.position_type) || null;
 }
 
+// ========== รอบ 2026-Q2 — ฟอร์มใหม่จาก forms-2026-Q2.js + Roster ฝั่ง server ==========
+// true เมื่อรอบที่กำลังดู/กรอก คือรอบของ FORM_2026_Q2 (2026 / Q2)
+function isQ2FormRound() {
+  if (typeof FORM_2026_Q2 === 'undefined') return false;
+  const p = getCurrentPeriod();
+  return String(p.year) === String(FORM_2026_Q2.year) && p.quarter === FORM_2026_Q2.quarter;
+}
+
+// แถว Roster ของพนักงานในรอบที่กำลังดู (server ส่งมาใน getAllData)
+function getRosterRow(empId) {
+  if (!empId || !allData || !Array.isArray(allData.roster)) return null;
+  return allData.roster.find(r => sameId(r.employee_id, empId)) || null;
+}
+
+// ชุดสมรรถนะของพนักงานในรอบ 2026-Q2 (ตาม form_set ใน Roster)
+function getQ2Competencies(emp) {
+  if (!emp || typeof FORM_2026_Q2 === 'undefined') return null;
+  const row = getRosterRow(emp.id);
+  const set = row && FORM_2026_Q2.positionSets[row.form_set];
+  return set ? set.items : null;
+}
+
+// ชื่อชุดฟอร์มตามตำแหน่ง (หัวฟอร์ม "สำหรับกลุ่ม... ตำแหน่ง : ...")
+function getQ2SetTitle(empId) {
+  const row = getRosterRow(empId);
+  const set = row && typeof FORM_2026_Q2 !== 'undefined' && FORM_2026_Q2.positionSets[row.form_set];
+  return set && set.titles && set.titles[0] ? set.titles[0] : '';
+}
+
+// ผู้ประเมินของพนักงาน — รอบ Q2 ใช้ manager_id จาก Roster (ถ้ามี) ไม่งั้นใช้ข้อมูลพนักงาน
+function evaluatorIdOf(emp) {
+  if (!emp) return '';
+  if (isQ2FormRound()) {
+    const row = getRosterRow(emp.id);
+    if (row && row.manager_id) return row.manager_id;
+  }
+  return emp.manager_id || '';
+}
+
+// หาข้อมูลบุคคลจากทุกแหล่ง (REAL_EMPLOYEES / Sheets / ผู้ใช้ปัจจุบัน) — รองรับพนักงานใหม่ที่ไม่มีใน REAL_EMPLOYEES
+function findPerson(empId) {
+  return getMockUsers().find(u => sameId(u.id, empId))
+      || (allData.employees || []).find(e => sameId(e.id, empId))
+      || (currentUser && sameId(currentUser.id, empId) ? currentUser : null);
+}
+
+// คะแนนส่วนที่ 1 — รอบ 2026-Q2 เต็ม 50 เสมอ (5 ข้อ ×2 / 10 ข้อ ×1 สูตรเดียวกับ server)
+// รอบก่อนหน้า: รวมคะแนนตรงๆ เหมือนเดิม (ไม่เปลี่ยนผลของรายงานเก่า)
+function calcIndividualScore1(competencies, scoreOf) {
+  if (!competencies || !competencies.length) return 0;
+  const sum = competencies.reduce((s, c) => s + (Number(scoreOf(c)) || 0), 0);
+  if (!isQ2FormRound()) return sum;
+  return Math.round(sum * 50 / (5 * competencies.length) * 100) / 100;
+}
+
+// ===== กัน XSS: ข้อความที่ผู้ใช้พิมพ์ถูก escape ตั้งแต่ตอนโหลดข้อมูล (หน้าจอใช้ innerHTML หลายจุด) =====
+const HTML_ESC = { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' };
+function escapeHTML(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, ch => HTML_ESC[ch]); }
+function unescapeHTML(v) {
+  return typeof v !== 'string' ? v
+    : v.replace(/&(amp|lt|gt|quot|#39);/g, (m, k) => ({ amp:'&', lt:'<', gt:'>', quot:'"', '#39':"'" })[k]);
+}
+function mapStringsDeep(v, fn) {
+  if (typeof v === 'string') return fn(v);
+  if (Array.isArray(v)) return v.map(x => mapStringsDeep(x, fn));
+  if (v && typeof v === 'object') { const o = {}; Object.keys(v).forEach(k => { o[k] = mapStringsDeep(v[k], fn); }); return o; }
+  return v;
+}
+// ใช้ตอนคัดลอกข้อมูลเดิมกลับเข้าฟอร์มที่กำลังแก้ไข (เพื่อไม่ให้ escape ซ้อนตอนส่งใหม่)
+// ⚠️ ค่าที่ได้เป็นข้อความดิบ — ทุกจุดที่ใส่ลง HTML ต้องผ่าน escapeHTML() (ช่อง textarea / value / div)
+function rawFormCopy(obj) { return mapStringsDeep(obj || {}, unescapeHTML); }
+
+// รหัสคำขอ (UUID) กันกดส่งซ้ำ — server คืนผลเดิมถ้ารหัสซ้ำ
+function newRequestId() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+}
+
+// วันปิดของขั้น (self / mgr / exec) ของรอบที่กำลังดู — ถ้าเป็นรอบที่เปิดอยู่ใช้ค่าจาก Settings ใหม่
+function getStageDeadline(stage) {
+  const active = getActiveRound();
+  const p = getCurrentPeriod();
+  if (active && String(active.year) === String(p.year) && active.quarter === p.quarter) {
+    return (roundSettings?.deadlines || {})[stage] || '';
+  }
+  return stage === 'self' ? (allData.settings?.eval_end_date || '') : '';
+}
+
+// กล่องแจ้ง "ไม่อยู่ในรอบประเมินนี้"
+function notInRoundNoticeHTML(who) {
+  return `<div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:var(--radius);padding:16px 20px;font-size:13px;color:#92400E;margin-top:12px;max-width:560px">
+    <strong>${who || 'พนักงาน'}ไม่อยู่ในรายชื่อรอบประเมินนี้</strong> (${periodLabel()})<br>
+    หากคิดว่าไม่ถูกต้อง กรุณาติดต่อ HR
+  </div>`;
+}
+
 // คืนค่า behavior list ของพนักงาน — ใช้ per-employee behaviors ก่อน, fallback INDIVIDUAL_BEHAVIOR_LIST
 function getEffectiveBehaviors(emp) {
+  // รอบ 2026-Q2: Core Behaviors ชุดเดียวกันทุกคน
+  if (isQ2FormRound()) return FORM_2026_Q2.coreBehaviors;
   if (!emp) return INDIVIDUAL_BEHAVIOR_LIST;
   if (emp.behaviors && emp.behaviors.length > 0) return emp.behaviors;
   return INDIVIDUAL_BEHAVIOR_LIST;
@@ -540,9 +644,24 @@ function getGrade(score) {
 }
 
 // ========== Period Q1/Q2 ==========
+// รอบที่เปิดอยู่ (จาก Settings ฝั่ง server) — null ถ้ายังไม่ได้ตั้ง หรือปิดรับข้อมูลอยู่
+function getActiveRound() {
+  const s = roundSettings;
+  if (!s || !s.active_year || !s.active_quarter) return null;
+  return { year: parseInt(s.active_year), quarter: s.active_quarter };
+}
+
+// HR / ผู้บริหาร เลือกดูรอบเก่าได้ — พนักงาน/หัวหน้าใช้รอบที่เปิดอยู่เสมอ
+function canBrowsePeriods() {
+  return !!currentUser && (currentUser.role === 'hr' || currentUser.role === 'executive');
+}
+
 function getCurrentPeriod() {
+  const active = getActiveRound();
+  if (active && !canBrowsePeriods()) return active;
   const saved = localStorage.getItem('apex_period');
   if (saved) return JSON.parse(saved);
+  if (active) return active;
   const month = new Date().getMonth() + 1; // 1-12
   return { year: new Date().getFullYear(), quarter: month <= 6 ? 'Q1' : 'Q2' };
 }
@@ -555,6 +674,16 @@ function setPeriod(year, quarter) {
   };
   localStorage.setItem('apex_period', JSON.stringify(next));
   updatePeriodUI();
+  // ข้อมูลแยกตามรอบแล้ว → เปลี่ยนรอบต้องโหลดข้อมูลใหม่และวาดหน้าเดิมใหม่
+  if (currentUser) refreshCurrentView();
+}
+
+async function refreshCurrentView() {
+  showLoading(true);
+  try { await loadAllData(); } catch (e) {}
+  finally { showLoading(false); }
+  const v = viewHistory.pop();
+  if (v) showView(v); else goDashboard();
 }
 
 function periodLabel() {
@@ -594,6 +723,8 @@ function initPeriodYearSelect() {
 // ========== State ==========
 let currentUser        = null;
 let currentEvalEmployeeId = null;
+// Settings ของรอบจาก server: { active_year, active_quarter, deadlines:{self,mgr,exec}, form_version, server_today }
+let roundSettings      = JSON.parse(sessionStorage.getItem('fmc_round') || 'null');
 
 // เปรียบ id แบบ case-insensitive (Sheet เก็บ lowercase, REAL_EMPLOYEES เก็บ uppercase)
 function sameId(a, b) { return String(a).toLowerCase() === String(b).toLowerCase(); }
@@ -620,8 +751,12 @@ let currentMgrBehavior = {}; // คะแนนพฤติกรรมที่
 // ========== Init ==========
 document.addEventListener('DOMContentLoaded', () => {
   const saved = sessionStorage.getItem('apex_user');
-  if (saved) { currentUser = JSON.parse(saved); enterApp(); }
+  // โหมดจริงต้องมี token ด้วย — ไม่มี token = ต้อง login ใหม่
+  const hasSession = isMockMode() || !!sessionStorage.getItem('fmc_token');
+  if (saved && hasSession) { currentUser = JSON.parse(saved); enterApp(); }
 });
+
+function isMockMode() { return APPS_SCRIPT_URL === 'YOUR_APPS_SCRIPT_URL_HERE'; }
 
 // ========== LOGIN ==========
 async function handleLogin(e) {
@@ -634,18 +769,26 @@ async function handleLogin(e) {
   btn.textContent = 'กำลังเข้าสู่ระบบ...';
   btn.disabled    = true;
   try {
-    const user = await apiGet({ action:'login', username, password });
+    const res  = await apiGet({ action:'login', username, password });
+    // server ใหม่คืน { token, user, must_change_password } — mock mode คืน user ตรงๆ
+    const user = res && res.user ? res.user : res;
     if (!user || !user.id) throw new Error('invalid');
+    if (res && res.token) sessionStorage.setItem('fmc_token', res.token);
     // merge competencies จาก REAL_EMPLOYEES เข้า currentUser (ไม่ถูกเก็บใน Sheets)
     const localEmp = REAL_EMPLOYEES.find(r => sameId(r.id, user.id));
     if (localEmp && localEmp.competencies) user.competencies = localEmp.competencies;
     if (localEmp && localEmp.behaviors)    user.behaviors    = localEmp.behaviors;
     currentUser = user;
     // ตรวจว่าต้องบังคับเปลี่ยนรหัสไหม (manager/executive ที่ยังใช้ 1234)
-    currentUser._mustChangePwd = (password === '1234' && (user.role === 'manager' || user.role === 'executive'));
+    currentUser._mustChangePwd = (res && res.user)
+      ? !!res.must_change_password   // server ตัดสิน (HR reset / หัวหน้า-ผู้บริหาร-HR ที่ยังใช้ 1234)
+      : (password === '1234' && (user.role === 'manager' || user.role === 'executive'));
     sessionStorage.setItem('apex_user', JSON.stringify(user));
     enterApp();
-  } catch {
+  } catch (err) {
+    // แสดงข้อความจาก server ถ้ามี (เช่น "ลองใหม่ภายหลัง" เมื่อใส่รหัสผิดหลายครั้ง)
+    if (!errEl.dataset.def) errEl.dataset.def = errEl.textContent;
+    errEl.textContent = (err && err.code && err.message) ? err.message : errEl.dataset.def;
     errEl.classList.remove('hidden');
   } finally {
     btn.textContent = 'เข้าสู่ระบบ';
@@ -654,7 +797,18 @@ async function handleLogin(e) {
 }
 
 function logout() {
+  // แจ้ง server ยกเลิก token (ไม่ต้องรอผล)
+  if (!isMockMode() && sessionStorage.getItem('fmc_token')) {
+    apiCall({ action:'logout' }).catch(() => {});
+  }
   sessionStorage.removeItem('apex_user');
+  sessionStorage.removeItem('fmc_token');
+  sessionStorage.removeItem('fmc_round');
+  // ล้าง cache ข้อมูลประเมินทุกรอบ — กันคนถัดไปในเครื่องเดียวกันเห็นข้อมูลคนก่อน
+  Object.keys(sessionStorage).filter(k => k.startsWith('apex_data')).forEach(k => sessionStorage.removeItem(k));
+  allData = { employees: [], selfEvals: [], managerEvals: [], execDecisions: [], roster: [] };
+  roundSettings = null;
+  loadSeq++;  // ผลของการโหลดที่ยังค้างอยู่จะถูกทิ้ง
   currentUser = null;
   viewHistory = [];
   document.getElementById('view-login').classList.remove('hidden');
@@ -667,10 +821,14 @@ function logout() {
 async function enterApp() {
   document.getElementById('view-login').classList.add('hidden');
   document.getElementById('app-shell').classList.remove('hidden');
+  showLoading(true);
+  // โหลดรอบที่เปิดอยู่ก่อน — ทุกคนเริ่มที่รอบนี้ (HR/ผู้บริหารเปลี่ยนไปดูรอบเก่าได้ภายหลัง)
+  await loadRoundSettings(true);
+  const active = getActiveRound();
+  if (active) localStorage.setItem('apex_period', JSON.stringify(active));
   initPeriodYearSelect();
   renderSidebar();
-  showLoading(true);
-  await loadAllData();
+  try { await loadAllData(); } catch (e) {}
   showLoading(false);
   goDashboard();
   checkForceChangePassword();
@@ -698,8 +856,11 @@ async function submitForceChangePassword() {
     errEl.textContent = 'รหัสผ่านไม่ตรงกัน กรุณากรอกอีกครั้ง'; errEl.classList.remove('hidden'); return;
   }
   try {
-    await apiPost({ action: 'changePassword', userId: currentUser.id, newPassword: newPwd });
+    const res = await apiPost({ action: 'changePassword', userId: currentUser.id, newPassword: newPwd });
+    // server ยกเลิก token เดิมเมื่อเปลี่ยนรหัส แล้วส่ง token ใหม่กลับมา
+    if (res && res.token) sessionStorage.setItem('fmc_token', res.token);
     currentUser._mustChangePwd = false;
+    sessionStorage.setItem('apex_user', JSON.stringify(currentUser));
     document.getElementById('modal-force-password').classList.add('hidden');
     showToast('เปลี่ยนรหัสผ่านสำเร็จ', 'success');
   } catch {
@@ -716,8 +877,9 @@ async function unlockEval(type, empId, empName) {
     await loadAllData();
     renderAdminTable();
     showToast(`ปลดล็อก ${label} ของ ${empName} สำเร็จ`, 'success');
-  } catch {
-    showToast('เกิดข้อผิดพลาด กรุณาลองใหม่', 'error');
+  } catch (e) {
+    // แสดงเหตุผลจาก server (เช่น "ไม่พบข้อมูล" เมื่อยังไม่มีแบบประเมินในรอบนี้)
+    showToast(e && e.code ? e.message : 'เกิดข้อผิดพลาด กรุณาลองใหม่', 'error');
   }
 }
 
@@ -809,27 +971,82 @@ function renderSidebar() {
 }
 
 // ========== DATA ==========
-async function loadAllData() {
-  try {
-    const data = await apiGet({ action:'getAllData', userId:currentUser.id, role:currentUser.role, group:currentUser.group });
-    allData = data;
-  } catch {
-    const cached = sessionStorage.getItem('apex_data');
-    if (cached) allData = JSON.parse(cached);
-  }
-  // โหลด settings แยก — ใช้กับทุก role เพื่อเช็ควันหมดเวลาประเมิน
+// โหลด Settings ของรอบ (รอบที่เปิดอยู่ + วันปิดแต่ละขั้น) จาก server
+let roundSettingsAt = 0;  // เวลาที่โหลด Settings ล่าสุด — ไม่โหลดซ้ำภายใน 60 วินาที (ลดจำนวน request)
+async function loadRoundSettings(force) {
+  if (!force && roundSettings && Date.now() - roundSettingsAt < 60000) return;
   try {
     const s = await apiGet({ action:'getSettings', _t: Date.now() }); // _t ป้องกัน browser cache
-    if (s && !s.error) allData.settings = s;
+    if (s && !s.error) {
+      roundSettings = s;
+      roundSettingsAt = Date.now();
+      sessionStorage.setItem('fmc_round', JSON.stringify(s));
+    }
   } catch { /* ใช้ค่าเดิมหากโหลดไม่ได้ */ }
-  if (allData) sessionStorage.setItem('apex_data', JSON.stringify(allData));
+}
+
+// เก็บเฉพาะแถวของรอบที่เลือก (กันข้อมูลรอบเก่าปนกับรอบใหม่ — server กรองแล้ว ตรงนี้กรองซ้ำอีกชั้น)
+function filterDataByPeriod(data, p) {
+  const inPeriod = r => String(r.year) === String(p.year) && r.quarter === p.quarter;
+  return {
+    ...data,
+    employees:     data.employees     || [],
+    selfEvals:     (data.selfEvals     || []).filter(inPeriod),
+    managerEvals:  (data.managerEvals  || []).filter(inPeriod),
+    execDecisions: (data.execDecisions || []).filter(inPeriod),
+    roster:        (data.roster        || []).filter(inPeriod),
+  };
+}
+
+let loadSeq = 0;  // ลำดับการโหลด — ผลลัพธ์ที่มาช้ากว่าการโหลดล่าสุดจะถูกทิ้ง
+async function loadAllData() {
+  const seq = ++loadSeq;
+  const startUser = currentUser;
+  await loadRoundSettings();
+  if (seq !== loadSeq || currentUser !== startUser || !currentUser) return;  // logout / โหลดใหม่ระหว่างรอ
+  const p = getCurrentPeriod();
+  // cache แยกตามผู้ใช้ + รอบ
+  const cacheKey = `apex_data_${String(currentUser.id).toLowerCase()}_${p.year}_${p.quarter}`;
+  let data = null;
+  try {
+    data = await apiGet({ action:'getAllData', year:p.year, quarter:p.quarter,
+                          userId:currentUser.id, role:currentUser.role, group:currentUser.group }); // userId/role/group ใช้เฉพาะ mock mode — server ใช้ตัวตนจาก token
+  } catch (e) {
+    // ถ้าปัญหาเป็นเรื่องสิทธิ์ ห้ามใช้ cache เก่า
+    if (!(e && e.code && String(e.code).startsWith('AUTH'))) {
+      const cached = sessionStorage.getItem(cacheKey);
+      if (cached) data = JSON.parse(cached);
+    }
+  }
+  if (seq !== loadSeq || currentUser !== startUser || !currentUser) return;  // มีการโหลดใหม่กว่า / logout แล้ว
+  if (!data) {
+    // โหลดไม่สำเร็จและไม่มี cache ของรอบนี้ → ห้ามแสดงข้อมูลของรอบอื่นค้างไว้
+    if (!allData._period || String(allData._period.year) !== String(p.year) || allData._period.quarter !== p.quarter) {
+      allData = { employees: allData.employees || [], selfEvals: [], managerEvals: [], execDecisions: [], roster: [],
+                  settings: roundSettings || {}, _period: p };
+      showToast('โหลดข้อมูลไม่สำเร็จ กรุณาลองใหม่', 'error');
+    }
+  }
+  if (data) {
+    data = filterDataByPeriod(data, p);
+    // escape ข้อความที่ผู้ใช้พิมพ์ (แบบประเมิน/ความเห็น) ก่อนนำไปแสดง — กัน XSS ข้ามสิทธิ์ (พนักงาน → หัวหน้า/HR)
+    if (!data._escaped) {
+      ['selfEvals','managerEvals','execDecisions'].forEach(k => { data[k] = mapStringsDeep(data[k], escapeHTML); });
+      data._escaped = true;
+    }
+    data._period = p;
+    allData = data;
+    // ใช้ร่วมกับโค้ดเดิมที่อ่าน allData.settings (เช่น หน้าตั้งค่า HR)
+    allData.settings = roundSettings || {};
+    sessionStorage.setItem(cacheKey, JSON.stringify(allData));
+  }
   updateProgressBar();
 }
 
 function updateProgressBar() {
   const u = currentUser;
   let pool = [];
-  if (u.role === 'manager')   pool = allData.employees.filter(e => sameId(e.manager_id, u.id) && (e.role === 'employee' || e.role === 'manager'));
+  if (u.role === 'manager')   pool = allData.employees.filter(e => sameId(evaluatorIdOf(e), u.id) && (e.role === 'employee' || e.role === 'manager'));
   if (u.role === 'executive') pool = allData.employees.filter(e => e.role === 'employee' || e.role === 'manager');
   if (!pool.length) return;
   const done = pool.filter(e => allData.managerEvals.some(m => sameId(m.employee_id, e.id))).length;
@@ -941,7 +1158,7 @@ async function renderMgrDashboard() {
   const seen = new Set(allData.employees.map(e => e.id.toLowerCase()));
   const extra = isMD ? REAL_EMPLOYEES.filter(e => !seen.has(e.id.toLowerCase())) : [];
   const allEmps = [...allData.employees, ...extra];
-  const myTeam = allEmps.filter(e => sameId(e.manager_id, currentUser.id) && (e.role === 'employee' || e.role === 'manager' || (isMD && e.role === 'executive')));
+  const myTeam = allEmps.filter(e => sameId(evaluatorIdOf(e), currentUser.id) && (e.role === 'employee' || e.role === 'manager' || (isMD && e.role === 'executive')) && inDashboardRound(e)); // รอบ Q2: เฉพาะคนใน Roster
   const done   = myTeam.filter(e => allData.managerEvals.some(m => sameId(m.employee_id, e.id)));
 
   document.getElementById('mgr-period-badge').textContent = periodLabel();
@@ -1095,6 +1312,9 @@ function removeMgrSelfUpload() {
 }
 
 // ========== EXECUTIVE DASHBOARD ==========
+// รอบ 2026-Q2: Dashboard นับ/แสดงเฉพาะคนใน Roster (รอบเก่าแสดงทุกคนเหมือนเดิม)
+function inDashboardRound(emp) { return !isQ2FormRound() || !!getRosterRow(emp.id); }
+
 function renderExecDashboard() {
   // ปรับ title ตาม role
   const titleEl = document.getElementById('exec-dashboard-title');
@@ -1105,7 +1325,7 @@ function renderExecDashboard() {
   const allGroups   = ['FMC','ISEC','PPP','BNT','NSP','SCA'];
   const visGroups   = isSuperExec ? allGroups : [currentUser.group];
   const emps = allData.employees.filter(e =>
-    (e.role === 'employee' || e.role === 'manager') && visGroups.includes(e.group)
+    (e.role === 'employee' || e.role === 'manager') && visGroups.includes(e.group) && inDashboardRound(e)
   );
 
   // stat cards — แสดงเฉพาะกลุ่มที่มองเห็นได้
@@ -1147,7 +1367,7 @@ function filterExecTable() {
   // กรองตาม group ก่อน เพื่อ rebuild dept list — executive ที่ไม่ใช่ super ถูก lock ที่ group ตัวเอง
   const byGroup = allData.employees.filter(e =>
     (e.role === 'employee' || e.role === 'manager') &&
-    (!grp || e.group === grp)
+    (!grp || e.group === grp) && inDashboardRound(e)
   );
 
   // rebuild dept dropdown ให้ตรงกับ group ที่เลือก — คงค่าที่เลือกไว้ถ้ายังมีอยู่
@@ -1168,6 +1388,8 @@ function filterExecTable() {
 function renderExecTable(employees) {
   const tbody = document.getElementById('exec-employee-list');
   const empty = document.getElementById('exec-empty');
+  // รอบ 2026-Q2: ฟอร์มใหม่ไม่มีช่อง "สรุป ส่วนที่ 1/2" → ซ่อน 2 คอลัมน์นี้ (คอลัมน์ที่ 9–10)
+  tbody.closest('table')?.classList.toggle('hide-part-summary', isQ2FormRound());
   tbody.innerHTML = '';
   if (!employees.length) { empty.classList.remove('hidden'); return; }
   empty.classList.add('hidden');
@@ -1252,6 +1474,8 @@ function renderResetSection() {
   const container = document.getElementById('reset-section');
   if (!container) return;
   if (!isAdminOrHR) { container.innerHTML = ''; return; }
+  // ปิดการล้างข้อมูลผ่านเว็บแล้ว (ป้องกันข้อมูลหาย) — เจ้าของระบบทำได้ใน Apps Script editor เท่านั้น
+  if (!isMockMode()) { container.innerHTML = ''; return; }
 
   const p = getCurrentPeriod();
   container.innerHTML = `
@@ -1298,6 +1522,32 @@ function renderSettingsSection() {
   if (!container) return;
   if (!isAdminOrHR) { container.innerHTML = ''; return; }
 
+  // รอบที่เปิดอยู่จาก Settings ใหม่ — ตั้งวันปิดแยก 3 ขั้น (พนักงาน / หัวหน้า / Director)
+  const active = getActiveRound();
+  if (active) {
+    const dl = roundSettings?.deadlines || {};
+    const thDate = d => d ? new Date(d).toLocaleDateString('th-TH',{year:'numeric',month:'long',day:'numeric'}) : 'ไม่กำหนด';
+    container.innerHTML = `
+    <div class="form-card" style="margin-top:24px">
+      <div class="card-header-row">
+        <h3 class="card-section-title">⏱ กำหนดวันปิดการประเมิน — รอบ ${active.quarter} / ${active.year}</h3>
+      </div>
+      <p style="font-size:13px;color:var(--text-2);margin-bottom:16px">
+        นับถึงสิ้นวันที่กำหนด (เวลาไทย) — เว้นว่าง = เปิดตลอดรอบ · เปลี่ยนรอบที่เปิดอยู่ได้ที่ Settings sheet (active_year / active_quarter)
+      </p>
+      <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+        ${[['self','พนักงาน'],['mgr','หัวหน้า'],['exec','Director']].map(([k,label]) => `
+          <div>
+            <label class="field-label">${label}</label>
+            <input type="date" class="field-input" id="deadline-${k}-input" value="${dl[k]||''}" style="width:170px">
+          </div>`).join('')}
+        <button class="btn-primary" onclick="saveRoundDeadlines()">บันทึก</button>
+      </div>
+      <p style="font-size:12px;color:var(--text-2);margin-top:8px">ตอนนี้: พนักงาน <strong>${thDate(dl.self)}</strong> · หัวหน้า <strong>${thDate(dl.mgr)}</strong> · Director <strong>${thDate(dl.exec)}</strong></p>
+    </div>`;
+    return;
+  }
+
   const currentEnd = allData.settings?.eval_end_date || '';
   container.innerHTML = `
     <div class="form-card" style="margin-top:24px">
@@ -1318,6 +1568,24 @@ function renderSettingsSection() {
       ${currentEnd ? `<p style="font-size:12px;color:var(--text-2);margin-top:8px">ตั้งค่าอยู่: <strong>${new Date(currentEnd).toLocaleDateString('th-TH',{year:'numeric',month:'long',day:'numeric'})}</strong></p>` : ''}
     </div>
   `;
+}
+
+// บันทึกวันปิด 3 ขั้นของรอบที่เปิดอยู่ (key: deadline_<stage>_<ปี>_<ไตรมาส>)
+async function saveRoundDeadlines() {
+  const active = getActiveRound();
+  if (!active) return;
+  const settings = {};
+  ['self','mgr','exec'].forEach(k => {
+    settings[`deadline_${k}_${active.year}_${active.quarter}`] = document.getElementById(`deadline-${k}-input`)?.value || '';
+  });
+  showLoading(true);
+  try {
+    await apiPost({ action:'saveSettings', settings });
+    await loadRoundSettings(true);
+    renderSettingsSection();
+    showToast('บันทึกวันปิดการประเมินสำเร็จ', 'success');
+  } catch (e) { showToast(e && e.code ? e.message : 'เกิดข้อผิดพลาด', 'error'); }
+  finally  { showLoading(false); }
 }
 
 async function saveEvalSettings() {
@@ -1369,13 +1637,17 @@ async function confirmResetData(resetAll) {
 }
 
 function renderAdminTable() {
+  // ซ่อนปุ่ม Import Excel ในโหมดจริง — ปุ่มนี้ยังไม่อ่านไฟล์ที่เลือกจริง (ใช้ REAL_EMPLOYEES แทน) จะสร้างบัญชีให้คนลาออกได้
+  const importBtn = document.querySelector('[onclick*="import-file-input"]');
+  if (importBtn) importBtn.style.display = isMockMode() ? '' : 'none';
   const grp    = document.getElementById('admin-filter-group')?.value || '';
   const role   = document.getElementById('admin-filter-role')?.value  || '';
   const search = (document.getElementById('admin-search')?.value || '').toLowerCase();
 
   // merge allData + REAL_EMPLOYEES (executive อาจไม่ถูกส่งมาจาก Google Sheets) แล้ว deduplicate
   const seen = new Set(allData.employees.map(e => e.id.toLowerCase()));
-  const extra = REAL_EMPLOYEES.filter(e => !seen.has(e.id.toLowerCase()));
+  // เติมเฉพาะ executive — คนลาออกที่ปิดบัญชีใน Users แล้วต้องไม่กลับมาแสดง
+  const extra = REAL_EMPLOYEES.filter(e => e.role === 'executive' && !seen.has(e.id.toLowerCase()));
   const allEmps = [...allData.employees, ...extra];
 
   let list = allEmps.filter(e => {
@@ -1471,9 +1743,17 @@ function openEmployeeModal(empId = null) {
   document.getElementById('modal-title').textContent = empId ? 'แก้ไขข้อมูลพนักงาน' : 'เพิ่มพนักงาน';
 
   // เคลียร์ฟอร์ม
-  ['modal-name','modal-position','modal-username','modal-password'].forEach(id => {
-    document.getElementById(id).value = '';
+  ['modal-name','modal-position','modal-username','modal-password','modal-emp-id'].forEach(id => {
+    const el = document.getElementById(id); if (el) el.value = '';
   });
+  // รหัสพนักงาน: กรอกได้ตอนเพิ่มใหม่เท่านั้น (แก้ไขไม่ได้ เพราะใช้อ้างอิงผลประเมิน)
+  const idEl = document.getElementById('modal-emp-id');
+  if (idEl) { idEl.readOnly = !!empId; idEl.style.background = empId ? 'var(--bg)' : ''; }
+  // โหมดจริง: server ตั้งรหัสเริ่มต้น 1234 + บังคับเปลี่ยนเอง → ซ่อนช่อง Password
+  const pwdWrap = document.getElementById('modal-password-field');
+  if (pwdWrap) pwdWrap.style.display = isMockMode() ? '' : 'none';
+  const pwdNote = document.getElementById('modal-password-note');
+  if (pwdNote) pwdNote.style.display = isMockMode() || empId ? 'none' : '';
   ['modal-group','modal-position-type','modal-role','modal-manager'].forEach(id => {
     document.getElementById(id).value = '';
   });
@@ -1488,13 +1768,14 @@ function openEmployeeModal(empId = null) {
   if (empId) {
     const emp = allData.employees.find(e => sameId(e.id, empId));
     if (emp) {
+      if (idEl) idEl.value = emp.id || '';
       document.getElementById('modal-name').value          = emp.name         || '';
       document.getElementById('modal-group').value         = emp.group        || '';
       document.getElementById('modal-position').value      = emp.position     || '';
       document.getElementById('modal-position-type').value = emp.position_type|| '';
       document.getElementById('modal-role').value          = emp.role         || '';
       document.getElementById('modal-username').value      = emp.username     || '';
-      document.getElementById('modal-password').value      = emp.password     || '';
+      document.getElementById('modal-password').value      = isMockMode() ? (emp.password || '') : '';
       document.getElementById('modal-manager').value       = emp.manager_id   || '';
       // โหลด dept options แล้ว set ค่าเดิม
       onModalGroupChange();
@@ -1523,17 +1804,29 @@ async function saveEmployee() {
   const username     = document.getElementById('modal-username').value.trim();
   const password     = document.getElementById('modal-password').value.trim();
   const manager_id   = document.getElementById('modal-manager').value;
+  const empIdInput   = (document.getElementById('modal-emp-id')?.value || '').trim().toUpperCase();
 
   if (!name || !group || !position_type || !role || !username) {
     showToast('กรุณากรอกข้อมูลที่จำเป็นให้ครบ', 'error');
     return;
   }
+  // เพิ่มใหม่: ต้องใช้รหัสพนักงานจริง (เช่น FMC-123, OUTS-074) — ไม่สร้าง emp_xxx อีกแล้ว เพื่อให้ตรงกับ Roster
+  if (!editingEmployeeId) {
+    if (!/^[A-Z]{2,5}-\d{2,4}$/.test(empIdInput)) {
+      showToast('กรุณาใส่รหัสพนักงานจริง เช่น FMC-123 / OUTS-074', 'error'); return;
+    }
+    if ([...allData.employees, ...REAL_EMPLOYEES].some(e => sameId(e.id, empIdInput))) {
+      showToast(`รหัส ${empIdInput} มีอยู่ในระบบแล้ว`, 'error'); return;
+    }
+  }
 
   const payload = {
     action:        editingEmployeeId ? 'updateEmployee' : 'addEmployee',
-    id:            editingEmployeeId || `emp_${Date.now()}`,
-    name, group, department, position, position_type, role, username, password, manager_id,
+    id:            editingEmployeeId || empIdInput,
+    name, group, department, position, position_type, role, username, manager_id,
   };
+  // รหัสผ่านส่งเฉพาะ mock mode — โหมดจริง server ไม่รับรหัสผ่านจากฟอร์มนี้ (ใช้ปุ่ม Reset รหัส แทน)
+  if (isMockMode()) payload.password = password;
 
   showLoading(true);
   try {
@@ -1544,9 +1837,9 @@ async function saveEmployee() {
     persistEmployees();
     closeEmployeeModal();
     renderAdminTable();
-    showToast(editingEmployeeId ? 'แก้ไขข้อมูลสำเร็จ' : 'เพิ่มพนักงานสำเร็จ', 'success');
-  } catch {
-    showToast('เกิดข้อผิดพลาด', 'error');
+    showToast(editingEmployeeId ? 'แก้ไขข้อมูลสำเร็จ' : 'เพิ่มพนักงานสำเร็จ (รหัสผ่านเริ่มต้น 1234)', 'success');
+  } catch (e) {
+    showToast(e && e.code ? e.message : 'เกิดข้อผิดพลาด', 'error');
   } finally {
     showLoading(false);
   }
@@ -1573,6 +1866,8 @@ async function deleteEmployee(empId) {
 
 // ========== IMPORT EMPLOYEES FROM EXCEL ==========
 function importEmployees(event) {
+  // โหมดจริงปิดไว้ก่อน (ดู renderAdminTable) — เพิ่มพนักงานใหม่ผ่านปุ่ม "+ เพิ่มพนักงาน" แทน
+  if (!isMockMode()) { event.target.value = ''; showToast('ปิดการ Import ไว้ชั่วคราว — กรุณาเพิ่มพนักงานทีละคน', 'error'); return; }
   const file = event.target.files[0];
   if (!file) return;
 
@@ -1630,12 +1925,20 @@ async function renderSelfEvalForm() {
   const posType = currentUser.position_type || 'staff';
   const layout  = document.getElementById('self-eval-layout');
 
+  // รอบ 2026-Q2: ต้องมีชื่อใน Roster ก่อน
+  if (isQ2FormRound() && !getRosterRow(currentUser.id)) {
+    layout.innerHTML = notInRoundNoticeHTML('คุณ');
+    return;
+  }
+
   // ตรวจสอบวันหมดเวลาประเมิน — ถ้าเกินกำหนดให้หยุดที่นี่
-  const evalEndDate = allData.settings?.eval_end_date || '';
+  // รอบที่มี Settings ใหม่ → ใช้วันปิดของขั้น "พนักงาน" ของรอบนั้น (เทียบวันที่ตามเวลาไทยจาก server) / ไม่งั้นใช้ค่าเดิม
+  const evalEndDate = getStageDeadline('self');
   if (evalEndDate) {
     const today = new Date(); today.setHours(0,0,0,0);
     const endD  = new Date(evalEndDate); endD.setHours(0,0,0,0);
-    if (today > endD) {
+    const todayStr = roundSettings?.server_today || '';
+    if (todayStr ? todayStr > evalEndDate : today > endD) {
       const endTh = endD.toLocaleDateString('th-TH', { year:'numeric', month:'long', day:'numeric' });
       layout.innerHTML = `
         <div style="background:#FEF2F2;border:2px solid #FECACA;border-radius:var(--radius);padding:24px 28px;text-align:center;max-width:480px;margin:40px auto">
@@ -1672,7 +1975,7 @@ async function renderSelfEvalForm() {
     individualFormData = {};
     individualFormStep = 1;
     individualFormNoticeBanner = noticeBanner;
-    if (selfEval && selfEval.individual_data) Object.assign(individualFormData, selfEval.individual_data);
+    if (selfEval && selfEval.individual_data) Object.assign(individualFormData, rawFormCopy(selfEval.individual_data));
     renderIndividualSelfEvalLayout(layout, currentUser.id, isLocked, noticeBanner);
   } else if (isManagerType(posType)) {
     document.getElementById('self-eval-subtitle').textContent = 'ประเมินผลงานของตัวเอง (Manager / Director Form)';
@@ -2092,17 +2395,23 @@ async function submitSelfEval() {
 
 function renderIndividualInfoHeader(empId, readOnly) {
   // Header ข้อมูลพนักงาน + การลา — ตรง PDF ต้นฉบับ
-  const emp = getMockUsers().find(u => sameId(u.id, empId)) || {};
-  const mgr = getMockUsers().find(u => sameId(u.id, emp.manager_id));
+  const emp = findPerson(empId) || {};
+  const mgr = findPerson(evaluatorIdOf(emp));
   const period = getCurrentPeriod();
+  // รอบ 2026-Q2: ข้อมูลตำแหน่ง/แผนก/อายุงานจาก Roster (ตรงกับฟอร์มต้นฉบับ) และไม่มีตารางวันลา
+  const q2       = isQ2FormRound();
+  const roster   = q2 ? (getRosterRow(empId) || {}) : {};
+  const setTitle = q2 ? getQ2SetTitle(empId) : '';
+  const posText  = roster.position || emp.position || '';
+  const deptText = roster.dept || emp.department || '—';
   const thYear = (period.year || 2026) + 543;
   const isQ1 = (period.quarter || 'Q1') === 'Q1';
   const periodLabel = isQ1
     ? `1 มกราคม – 30 มิถุนายน ${thYear}`
     : `1 กรกฎาคม – 31 ธันวาคม ${thYear}`;
-  const leaveSick     = individualFormData.leave_sick     || '';
-  const leavePersonal = individualFormData.leave_personal || '';
-  const leaveVacation = individualFormData.leave_vacation || '';
+  const leaveSick     = escapeHTML(individualFormData.leave_sick     || '');  // กัน XSS (ข้อมูลดิบจากฟอร์ม)
+  const leavePersonal = escapeHTML(individualFormData.leave_personal || '');  // กัน XSS (ข้อมูลดิบจากฟอร์ม)
+  const leaveVacation = escapeHTML(individualFormData.leave_vacation || '');  // กัน XSS (ข้อมูลดิบจากฟอร์ม)
 
   const leaveCell = (id, val, label) => readOnly
     ? `<td style="padding:7px 10px;border:1px solid var(--border)"><span style="color:var(--text-3)">${label} สิทธิ์ใช้ไป (วัน)</span> <strong style="margin-left:6px">${val||'—'}</strong></td>`
@@ -2112,7 +2421,7 @@ function renderIndividualInfoHeader(empId, readOnly) {
     <div style="border:1.5px solid var(--border);border-radius:var(--radius);overflow:hidden;margin-bottom:20px;font-size:12px">
       <div style="background:var(--primary,#E02020);color:white;text-align:center;padding:10px 16px">
         <div style="font-size:15px;font-weight:700;letter-spacing:0.5px">ชุดประเมินผลการปฏิบัติงาน รอบ 6 เดือน</div>
-        <div style="font-size:12px;margin-top:3px;opacity:0.9">ตำแหน่ง : ${emp.position||''}</div>
+        <div style="font-size:12px;margin-top:3px;opacity:0.9">${setTitle || `ตำแหน่ง : ${emp.position||''}`}</div>
       </div>
       <div style="background:rgba(224,32,32,0.04);padding:5px 10px;font-size:11px;font-weight:700;border-bottom:1px solid var(--border);color:var(--primary,#E02020)">ข้อมูลผู้รับการประเมิน</div>
       <table style="width:100%;border-collapse:collapse;font-size:12px">
@@ -2126,13 +2435,18 @@ function renderIndividualInfoHeader(empId, readOnly) {
         </tr>
         <tr>
           <td style="padding:7px 10px;border:1px solid var(--border);color:var(--text-3)">ตำแหน่ง</td>
-          <td style="padding:7px 10px;border:1px solid var(--border);font-weight:600">${emp.position||''}</td>
+          <td style="padding:7px 10px;border:1px solid var(--border);font-weight:600">${posText}</td>
           <td style="padding:7px 10px;border:1px solid var(--border);color:var(--text-3)">สังกัดบริษัท</td>
           <td style="padding:7px 10px;border:1px solid var(--border);font-weight:600">${emp.group||''}</td>
           <td style="padding:7px 10px;border:1px solid var(--border);color:var(--text-3)">แผนก</td>
-          <td style="padding:7px 10px;border:1px solid var(--border);font-weight:600">${emp.department||'—'}</td>
+          <td style="padding:7px 10px;border:1px solid var(--border);font-weight:600">${deptText}</td>
         </tr>
+        ${q2 ? `<tr>
+          <td style="padding:7px 10px;border:1px solid var(--border);color:var(--text-3)">อายุงาน</td>
+          <td colspan="5" style="padding:7px 10px;border:1px solid var(--border);font-weight:600">${roster.tenure||'—'}</td>
+        </tr>` : ''}
       </table>
+      ${q2 ? '' : `
       <div style="background:rgba(224,32,32,0.04);padding:5px 10px;font-size:11px;font-weight:700;border-top:1px solid var(--border);border-bottom:1px solid var(--border);color:var(--primary,#E02020)">
         ข้อมูลการใช้สิทธิ์การลา
       </div>
@@ -2142,7 +2456,7 @@ function renderIndividualInfoHeader(empId, readOnly) {
           ${leaveCell('ileave_personal', leavePersonal, 'ลากิจ')}
           ${leaveCell('ileave_vacation', leaveVacation, 'ลาพักร้อน')}
         </tr>
-      </table>
+      </table>`}
       <!-- วัตถุประสงค์ของการประเมินผล — ตาม PDF ต้นฉบับ -->
       <div style="padding:10px 14px;font-size:12px;border-top:1px solid var(--border);font-style:italic;color:var(--text-2)">
         <strong style="font-style:normal">วัตถุประสงค์ของการประเมินผล :</strong> ร่วมทบทวนความสำเร็จ ชื่นชมผลงานที่ยอดเยี่ยม และวางแผนพัฒนาทักษะเพื่อการเติบโตร่วมกันในก้าวต่อไป
@@ -2152,14 +2466,14 @@ function renderIndividualInfoHeader(empId, readOnly) {
 }
 
 function renderIndividualSelfEvalLayout(container, empId, readOnly, noticeBanner) {
-  const emp = getMockUsers().find(u => sameId(u.id, empId));
+  const emp = findPerson(empId);
   const comps = getEffectiveCompetencies(emp);
   if (!emp || !comps) return;
   const existing = allData.selfEvals.find(s => sameId(s.employee_id, empId) && s.form_type === 'individual');
   if (existing && existing.individual_data) {
-    Object.assign(individualFormData, existing.individual_data);
+    Object.assign(individualFormData, rawFormCopy(existing.individual_data));
   }
-  renderIndividualStep(container, empId, readOnly, comps, noticeBanner || '');
+  renderIndividualStep(container, empId, readOnly, comps, noticeBanner || '', getEffectiveBehaviors(emp));
 }
 
 function renderIndividualStep(container, empId, readOnly, competencies, noticeBanner, behaviors) {
@@ -2218,7 +2532,7 @@ function individualFormNav(toStep, empId, readOnly) {
   });
   saveIndividualStepData(individualFormStep);
   individualFormStep = toStep;
-  const emp = getMockUsers().find(u => sameId(u.id, empId));
+  const emp = findPerson(empId);
   const container = document.getElementById('self-eval-layout');
   renderIndividualStep(container, empId, readOnly, getEffectiveCompetencies(emp) || [], individualFormNoticeBanner, getEffectiveBehaviors(emp));
 }
@@ -2295,7 +2609,7 @@ function renderIndividualStep1(competencies, readOnly) {
       </div>
       <div class="admin-evidence-wrap">
         <label class="field-label">ตัวอย่างเหตุการณ์จริง / ผลงานที่จับต้องได้ในรอบ 6 เดือน (โปรดระบุ)</label>
-        <textarea id="icomp_ev_${c.key}" class="field-textarea individual-comp-evidence" rows="2" placeholder="ระบุตัวอย่างเหตุการณ์จริง..." ${readOnly?'readonly':''}>${individualFormData[`icomp_ev_${c.key}`]||''}</textarea>
+        <textarea id="icomp_ev_${c.key}" class="field-textarea individual-comp-evidence" rows="2" placeholder="ระบุตัวอย่างเหตุการณ์จริง..." ${readOnly?'readonly':''}>${escapeHTML(individualFormData[`icomp_ev_${c.key}`]||'')}</textarea>
       </div>
     </div>
   `).join('<hr class="admin-divider">');
@@ -2341,7 +2655,7 @@ function renderIndividualStep2(readOnly, behaviors) {
         </div>
         <div class="admin-evidence-wrap">
           <label class="field-label">ตัวอย่างเหตุการณ์จริง / ผลงานที่จับต้องได้ในรอบ 6 เดือน (โปรดระบุ)</label>
-          <textarea id="ibeh_ev_${b.key}" class="field-textarea" rows="2" placeholder="ระบุตัวอย่างเหตุการณ์จริง..." ${readOnly?'readonly':''}>${individualFormData[`ibeh_ev_${b.key}`]||''}</textarea>
+          <textarea id="ibeh_ev_${b.key}" class="field-textarea" rows="2" placeholder="ระบุตัวอย่างเหตุการณ์จริง..." ${readOnly?'readonly':''}>${escapeHTML(individualFormData[`ibeh_ev_${b.key}`]||'')}</textarea>
         </div>
       </div>
     `).join('<hr class="admin-divider">')}
@@ -2372,9 +2686,9 @@ function renderIndividualStep3(readOnly, empId) {
           <div class="admin-comp-name">ภารกิจที่ ${i} (Objective)</div>
         </div>
         ${readOnly
-          ? `<div style="font-size:13px;padding:8px 0;color:var(--text-1)">${individualFormData[`okr${i}_objective`]||'—'}</div>`
+          ? `<div style="font-size:13px;padding:8px 0;color:var(--text-1)">${escapeHTML(individualFormData[`okr${i}_objective`]||'—')}</div>`
           : `<textarea id="okr${i}_objective" class="field-textarea" rows="2"
-               placeholder="ระบุภารกิจหลักของตำแหน่ง (เรื่องที่ต้องทำในหน้าที่)...">${individualFormData[`okr${i}_objective`]||''}</textarea>`
+               placeholder="ระบุภารกิจหลักของตำแหน่ง (เรื่องที่ต้องทำในหน้าที่)...">${escapeHTML(individualFormData[`okr${i}_objective`]||'')}</textarea>`
         }
         <div style="overflow-x:auto;margin-top:10px">
           <table style="width:100%;border-collapse:collapse;font-size:12px;min-width:500px">
@@ -2394,18 +2708,18 @@ function renderIndividualStep3(readOnly, empId) {
                     <td style="padding:5px 6px;border:1px solid var(--border);text-align:center;font-weight:700;font-size:11px;color:var(--text-3);background:var(--bg)">KR${ki+1}</td>
                     <td style="padding:4px;border:1px solid var(--border)">
                       ${readOnly
-                        ? `<div style="font-size:13px;padding:4px 6px">${individualFormData[`okr${i}_${kr}`]||'—'}</div>`
+                        ? `<div style="font-size:13px;padding:4px 6px">${escapeHTML(individualFormData[`okr${i}_${kr}`]||'—')}</div>`
                         : `<textarea id="okr${i}_${kr}" class="field-textarea" rows="2"
                              placeholder="ระบุ Key Result ${ki+1}..."
-                             style="margin:0;font-size:12px;border:none;border-radius:0;min-height:0;background:transparent">${individualFormData[`okr${i}_${kr}`]||''}</textarea>`
+                             style="margin:0;font-size:12px;border:none;border-radius:0;min-height:0;background:transparent">${escapeHTML(individualFormData[`okr${i}_${kr}`]||'')}</textarea>`
                       }
                     </td>
                     <td style="padding:4px;border:1px solid var(--border)">
                       ${readOnly
-                        ? `<div style="font-size:13px;padding:4px 6px;color:var(--primary)">${individualFormData[`okr${i}_actual${ki+1}`]||'—'}</div>`
+                        ? `<div style="font-size:13px;padding:4px 6px;color:var(--primary)">${escapeHTML(individualFormData[`okr${i}_actual${ki+1}`]||'—')}</div>`
                         : `<textarea id="okr${i}_actual${ki+1}" class="field-textarea" rows="2"
                              placeholder="ระบุผลลัพธ์ที่ทำได้จริง..."
-                             style="margin:0;font-size:12px;border:none;border-radius:0;min-height:0;background:transparent">${individualFormData[`okr${i}_actual${ki+1}`]||''}</textarea>`
+                             style="margin:0;font-size:12px;border:none;border-radius:0;min-height:0;background:transparent">${escapeHTML(individualFormData[`okr${i}_actual${ki+1}`]||'')}</textarea>`
                       }
                     </td>
                     <td style="padding:6px 8px;border:1px solid var(--border);${readOnly?'background:rgba(224,32,32,0.03)':'background:var(--bg-2,#F9F9F9)'}">
@@ -2447,7 +2761,7 @@ function renderIndividualStep4(readOnly, empId) {
       <div class="admin-review-block">
         <label class="field-label" style="font-weight:600;font-size:14px">${f.label}</label>
         <div class="admin-hint">${f.hint}</div>
-        <textarea id="ireview_${f.key}" class="field-textarea" rows="4" placeholder="กรอกรายละเอียด..." ${readOnly?'readonly':''}>${individualFormData[`ireview_${f.key}`]||''}</textarea>
+        <textarea id="ireview_${f.key}" class="field-textarea" rows="4" placeholder="กรอกรายละเอียด..." ${readOnly?'readonly':''}>${escapeHTML(individualFormData[`ireview_${f.key}`]||'')}</textarea>
       </div>
     `).join('')}
     <!-- ข้อที่ 4 หัวหน้างานกรอก — แสดงตลอดตาม PDF ต้นฉบับ -->
@@ -2471,13 +2785,18 @@ async function submitIndividualSelfEval(empId) {
   saveIndividualStepData(individualFormStep);
 
   // ตรวจสอบว่ากรอกครบไหม
-  const emp = getMockUsers().find(u => sameId(u.id, empId));
-  const comps = emp ? emp.competencies : [];
+  const emp = findPerson(empId);
+  const comps = getEffectiveCompetencies(emp) || [];
   const missing1 = comps.filter(c => !individualFormData[`icomp_${c.key}`]).length;
   const missing2 = getEffectiveBehaviors(emp).filter(b => !individualFormData[`ibeh_${b.key}`]).length;
   if (missing1 + missing2 > 0) {
     showToast(`กรุณากรอกให้ครบ — ส่วนที่ 1 ขาด ${missing1} ข้อ, ส่วนที่ 2 ขาด ${missing2} ข้อ`, 'error');
     return;
+  }
+  // รอบ 2026-Q2: ส่วนที่ 4 ต้องกรอกครบ 3 ข้อ (server ตรวจซ้ำ)
+  if (isQ2FormRound()) {
+    const miss4 = ['strengths','dev_needs','goals'].filter(f => !String(individualFormData[`ireview_${f}`]||'').trim()).length;
+    if (miss4) { showToast(`กรุณากรอกส่วนที่ 4 ให้ครบ — ขาด ${miss4} ข้อ`, 'error'); return; }
   }
 
   const payload = {
@@ -2487,6 +2806,8 @@ async function submitIndividualSelfEval(empId) {
     individual_data: { ...individualFormData },
     year:        getCurrentPeriod().year,
     quarter:     getCurrentPeriod().quarter,
+    form_version: isQ2FormRound() ? FORM_2026_Q2.version : undefined,
+    request_id:  newRequestId(),
   };
 
   showLoading(true);
@@ -3124,6 +3445,12 @@ async function renderMgrEvalForm() {
   const layout  = document.getElementById('mgr-eval-layout');
   const posType = emp.position_type || 'staff';
 
+  // รอบ 2026-Q2: พนักงานต้องอยู่ใน Roster ของรอบนี้
+  if (isQ2FormRound() && !getRosterRow(empId)) {
+    layout.innerHTML = notInRoundNoticeHTML(emp.name + ' ');
+    return;
+  }
+
   // ตรวจสอบ lock — ถ้า mgrEval มีอยู่แล้วและยังไม่ปลดล็อก → แสดง locked banner
   const existingMgrLock = allData.managerEvals.find(m => sameId(m.employee_id, empId));
   const mgrIsUnlocked   = existingMgrLock?.is_unlocked === true || existingMgrLock?.is_unlocked === 'true';
@@ -3138,7 +3465,10 @@ async function renderMgrEvalForm() {
   const realEmp = REAL_EMPLOYEES.find(r => sameId(r.id, empId));
   // ใช้ position_type จาก REAL_EMPLOYEES ก่อน (อัปเดตล่าสุด) ถ้าไม่มีค่อยใช้จาก allData
   const effectivePosType = (realEmp && realEmp.position_type) ? realEmp.position_type : posType;
-  const hasIndividual = !!getEffectiveCompetencies(realEmp) && !isAdminType(effectivePosType);
+  // รอบ 2026-Q2 ทุกคนใน Roster ใช้ Individual Form (ไม่ดู position_type)
+  const hasIndividual = isQ2FormRound()
+    ? !!getEffectiveCompetencies(realEmp || emp)
+    : (!!getEffectiveCompetencies(realEmp) && !isAdminType(effectivePosType));
 
   if (hasIndividual) {
     // Individual Form — ตรวจก่อน isManagerType เสมอ
@@ -3146,8 +3476,8 @@ async function renderMgrEvalForm() {
     individualMgrFormData = {};
     // โหลดข้อมูลที่หัวหน้าเคยบันทึกไว้แล้ว (ถ้ามี)
     const existingMgr = allData.managerEvals.find(m => sameId(m.employee_id, empId) && m.form_type === 'individual');
-    if (existingMgr?.individual_mgr_data) Object.assign(individualMgrFormData, existingMgr.individual_mgr_data);
-    renderIndividualMgrStep(layout, empId, getEffectiveCompetencies(realEmp));
+    if (existingMgr?.individual_mgr_data) Object.assign(individualMgrFormData, rawFormCopy(existingMgr.individual_mgr_data));
+    renderIndividualMgrStep(layout, empId, getEffectiveCompetencies(realEmp || emp));
   } else if (isManagerType(effectivePosType)) {
     renderOldMgrEvalLayout(layout, empId);
   } else if (isAdminType(effectivePosType)) {
@@ -3172,7 +3502,7 @@ function renderIndividualMgrStep(container, empId, competencies) {
     'ส่วนที่ 1 — สมรรถนะตามตำแหน่งงาน (Position Competencies)',
     'ส่วนที่ 2 — พฤติกรรมหลัก (Core Behaviors)',
     'ส่วนที่ 3 — ภารกิจหลัก / OKR — ข้อเสนอแนะแต่ละ KR',
-    'ส่วนที่ 4 — ทบทวนตนเองของพนักงาน + ข้อเสนอแนะหัวหน้า',
+    isQ2FormRound() ? 'ส่วนที่ 4 — ทบทวนตนเองของพนักงาน' : 'ส่วนที่ 4 — ทบทวนตนเองของพนักงาน + ข้อเสนอแนะหัวหน้า',
     'ส่วนที่ 5 — สรุปผลการประเมินและข้อเสนอแนะ',
   ];
 
@@ -3203,7 +3533,20 @@ function renderIndividualMgrStep(container, empId, competencies) {
   // header ข้อมูลพนักงาน (read-only ในมุมมองหัวหน้า)
   const mgrInfoHeader = renderIndividualInfoHeader(empId, true);
 
+  // เตือนหัวหน้าเมื่อพนักงานส่งแบบประเมินใหม่หลังจากหัวหน้าประเมินไปแล้ว (เช่น HR ปลดล็อกให้พนักงานแก้)
+  const prevMgr = allData.managerEvals.find(m => sameId(m.employee_id, empId));
+  const resubmitWarn = (selfEval && prevMgr && String(selfEval.submitted_at) > String(prevMgr.submitted_at))
+    ? `<div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:var(--radius);padding:10px 16px;margin-bottom:12px;font-size:13px;color:#92400E">
+         ⚠ <strong>พนักงานส่งแบบประเมินใหม่</strong> หลังจากที่คุณประเมินไว้ — กรุณาตรวจทานคะแนนและความเห็นอีกครั้ง
+       </div>` : '';
+  // พนักงานยังไม่ส่งแบบประเมินตนเอง → บันทึกไม่ได้ (server ตอบ ORDER) — เตือนตั้งแต่เปิดฟอร์ม
+  const noSelfWarn = !selfEval
+    ? `<div style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:var(--radius);padding:10px 16px;margin-bottom:12px;font-size:13px;color:#92400E">
+         ⏳ <strong>พนักงานยังไม่ส่งแบบประเมินตนเอง</strong> — ดูฟอร์มได้ แต่จะบันทึกการประเมินได้หลังพนักงานส่งแล้ว
+       </div>` : '';
+
   container.innerHTML = `
+    ${noSelfWarn}${resubmitWarn}
     <div class="form-card">
       ${mgrInfoHeader}
       ${progressHTML}
@@ -3219,7 +3562,7 @@ function renderIndividualMgrStep(container, empId, competencies) {
 function individualMgrFormNav(toStep, empId) {
   saveIndividualMgrStepData(individualMgrFormStep);
   individualMgrFormStep = toStep;
-  const realEmp = REAL_EMPLOYEES.find(r => sameId(r.id, empId));
+  const realEmp = REAL_EMPLOYEES.find(r => sameId(r.id, empId)) || findPerson(empId);
   const container = document.getElementById('mgr-eval-layout');
   renderIndividualMgrStep(container, empId, getEffectiveCompetencies(realEmp) || []);
 }
@@ -3324,12 +3667,11 @@ function selectMgrOverride(type, key, score, empId) {
   }
 
   // อัปเดตคะแนนรวมที่แสดงด้านล่าง
-  const realEmp = REAL_EMPLOYEES.find(r => sameId(r.id, empId));
+  const realEmp = REAL_EMPLOYEES.find(r => sameId(r.id, empId)) || findPerson(empId);
   if (type === 'icomp') {
-    const comps = realEmp?.competencies || [];
-    const newTotal = comps.reduce((sum, c) => {
-      return sum + (individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0);
-    }, 0);
+    // ใช้ชุดสมรรถนะจริงของพนักงาน (รวม posType / รอบ 2026-Q2) + คะแนนเต็ม 50 (5 ข้อ ×2)
+    const comps = getEffectiveCompetencies(realEmp) || [];
+    const newTotal = calcIndividualScore1(comps, c => individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0);
     const el = document.getElementById('mgr-step1-total');
     if (el) el.innerHTML = `${newTotal} <span style="font-size:16px;font-weight:400;color:var(--text-3)">/ 50</span>`;
   } else {
@@ -3382,9 +3724,8 @@ function renderIndividualMgrStep1(empId, selfData, competencies) {
             </div>`;
   }).join('');
 
-  const total50 = competencies.reduce((sum, c) => {
-    return sum + (individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0);
-  }, 0);
+  // คะแนนเต็ม 50 (5 ข้อ ×2 / 10 ข้อ ×1)
+  const total50 = calcIndividualScore1(competencies, c => individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0);
 
   return `
     <div style="font-size:12px;color:var(--text-3);margin-bottom:12px;padding:10px 14px;background:rgba(224,32,32,0.05);border-radius:var(--radius)">
@@ -3475,7 +3816,7 @@ function renderIndividualMgrStep3(empId, selfData) {
       const krVal  = selfData[`okr${i}_${kr}`]    || '—';
       const actVal = selfData[`okr${i}_${acts[ki]}`] || '—';
       const noteKey = `okr${i}_${kr}_note`;
-      const noteVal = individualMgrFormData[noteKey] || '';
+      const noteVal = escapeHTML(individualMgrFormData[noteKey] || '');  // กัน XSS (ข้อมูลดิบจากฟอร์ม)
       return `
         <tr>
           <td style="padding:5px 6px;border:1px solid var(--border);font-weight:700;font-size:11px;color:var(--text-3);background:var(--bg);width:32px;text-align:center">KR${ki+1}</td>
@@ -3528,7 +3869,7 @@ function renderIndividualMgrStep4(empId, selfData) {
 
   return `
     <div style="font-size:12px;color:var(--text-3);margin-bottom:14px;padding:10px 14px;background:rgba(224,32,32,0.05);border-radius:var(--radius)">
-      อ่านการทบทวนตนเองของพนักงาน แล้วกรอก <strong>ข้อเสนอแนะเพิ่มเติม</strong> ที่ช่องด้านล่าง
+      ${isQ2FormRound() ? 'อ่านการทบทวนตนเองของพนักงาน' : 'อ่านการทบทวนตนเองของพนักงาน แล้วกรอก <strong>ข้อเสนอแนะเพิ่มเติม</strong> ที่ช่องด้านล่าง'}
     </div>
 
     <!-- ทบทวนตนเองของพนักงาน (read-only) -->
@@ -3547,22 +3888,27 @@ function renderIndividualMgrStep4(empId, selfData) {
       </div>
     </div>
 
-    <!-- หัวหน้ากรอก support_note -->
+    <!-- หัวหน้ากรอก support_note (รอบ 2026-Q2 ไม่มีในฟอร์มต้นฉบับ) -->
+    ${isQ2FormRound() ? '' : `
     <div class="admin-review-block" style="border:1.5px solid var(--primary,#E02020);border-radius:var(--radius);padding:14px">
       <label class="field-label" style="font-weight:600;font-size:14px;color:var(--primary,#E02020)">ข้อเสนอแนะเพิ่มเติมจากหัวหน้างาน</label>
       <div class="admin-hint">(หัวหน้างานให้แนวทางการสนับสนุน เช่น การส่งเข้าคอร์สฝึกอบรม, การ Coaching รายบุคคล หรือการเปิดโอกาสให้ลองงานใหม่ๆ เพื่อปิดจุดอ่อนและส่งเสริมจุดแข็ง)</div>
       <textarea id="imgr_support_note" class="field-textarea" rows="4"
-        placeholder="กรอกข้อเสนอแนะ...">${individualMgrFormData.support_note||''}</textarea>
-    </div>
+        placeholder="กรอกข้อเสนอแนะ...">${escapeHTML(individualMgrFormData.support_note||'')}</textarea>
+    </div>`}
   `;
 }
 
 function renderIndividualMgrStep5(empId, selfData, competencies, behaviors) {
   // ส่วนที่ 5 — คะแนนรวมอัตโนมัติ (50+50=100) + 4 รายการ PDF ต้นฉบับ
   behaviors = behaviors || INDIVIDUAL_BEHAVIOR_LIST;
-  const score1 = competencies.reduce((sum, c) => sum + (individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0), 0);
+  // ส่วนที่ 1 เต็ม 50 เสมอ (5 ข้อ ×2 / 10 ข้อ ×1)
+  const score1 = calcIndividualScore1(competencies, c => individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0);
   const score2 = behaviors.reduce((sum, b) => sum + (individualMgrFormData[`mgr_ibeh_${b.key}`] || selfData[`ibeh_${b.key}`] || 0), 0);
-  const total  = score1 + score2;
+  const total  = Math.round((score1 + score2) * 100) / 100;
+  // รอบ 2026-Q2 ทำตามฟอร์มต้นฉบับ: 1.ภาพรวม 2.ปรับตำแหน่ง 3.แผนพัฒนา
+  const q2 = isQ2FormRound();
+  const no = q2 ? { overall:1, career:2, dev:3 } : { overall:3, career:5, dev:6 };
 
   const careerOptions = [
     { value:'promote',  label:'เสนอปรับเลื่อนตำแหน่ง ระบุตำแหน่งใหม่...' },
@@ -3591,26 +3937,28 @@ function renderIndividualMgrStep5(empId, selfData, competencies, behaviors) {
       </table>
     </div>
 
+    ${q2 ? '' : `
     <!-- 1. สรุปความเห็นแยกส่วนที่ 1 และ 2 -->
     <div class="form-field">
       <label class="field-label" style="font-weight:700">1. สรุปความเห็นด้านสมรรถนะตามตำแหน่งงาน (ส่วนที่ 1)</label>
       <textarea id="imgr_comment_comp" class="field-textarea" rows="3"
-        placeholder="สรุปความเห็นด้านสมรรถนะตามตำแหน่งงาน...">${individualMgrFormData.comment_comp||''}</textarea>
+        placeholder="สรุปความเห็นด้านสมรรถนะตามตำแหน่งงาน...">${escapeHTML(individualMgrFormData.comment_comp||'')}</textarea>
     </div>
 
     <div class="form-field">
       <label class="field-label" style="font-weight:700">2. สรุปความเห็นด้านพฤติกรรมหลัก (ส่วนที่ 2)</label>
       <textarea id="imgr_comment_beh" class="field-textarea" rows="3"
-        placeholder="สรุปความเห็นด้านพฤติกรรมหลัก...">${individualMgrFormData.comment_beh||''}</textarea>
-    </div>
+        placeholder="สรุปความเห็นด้านพฤติกรรมหลัก...">${escapeHTML(individualMgrFormData.comment_beh||'')}</textarea>
+    </div>`}
 
     <!-- 3. ภาพรวมการปฏิบัติงาน -->
     <div class="form-field">
-      <label class="field-label" style="font-weight:700">3. ภาพรวมการปฏิบัติงาน</label>
+      <label class="field-label" style="font-weight:700">${no.overall}. ${q2 ? 'สรุปความเห็นเกี่ยวกับภาพรวมการปฏิบัติงาน' : 'ภาพรวมการปฏิบัติงาน'}</label>
       <textarea id="imgr_overall_comment" class="field-textarea" rows="4"
-        placeholder="สรุปภาพรวมการปฏิบัติงานโดยรวม...">${individualMgrFormData.overall_comment||''}</textarea>
+        placeholder="สรุปภาพรวมการปฏิบัติงานโดยรวม...">${escapeHTML(individualMgrFormData.overall_comment||'')}</textarea>
     </div>
 
+    ${q2 ? '' : `
     <!-- 4. เสนอปรับเงินเดือน -->
     <div class="form-field">
       <label class="field-label" style="font-weight:700">4. เสนอเพื่อการปรับอัตราตอบแทน (โปรดทำเครื่องหมายในช่องที่ต้องการเพียง 1 ข้อ)</label>
@@ -3620,14 +3968,14 @@ function renderIndividualMgrStep5(empId, selfData, competencies, behaviors) {
             <input type="radio" name="imgr_recommendation" value="merit" ${individualMgrFormData.recommendation==='merit'?'checked':''} style="margin-top:2px">
             เสนอปรับขึ้น
             <input type="number" id="imgr_merit_pct" min="0" max="100" step="any"
-              value="${individualMgrFormData.merit_pct||''}" placeholder="0"
+              value="${escapeHTML(individualMgrFormData.merit_pct||'')}" placeholder="0"
               style="width:56px;padding:2px 6px;border:1px solid var(--border);border-radius:4px;font-size:13px;text-align:center">
             % ของฐานเงินเดือน
           </label>
           <div style="display:flex;flex-direction:column;gap:6px;padding-left:20px">
             <div style="display:flex;align-items:center;gap:6px;font-size:12px">
               <span style="white-space:nowrap;font-weight:600;color:var(--text-1)">กรอกเหตุผล</span>
-              <input type="text" id="imgr_rec_sub_other" value="${individualMgrFormData.rec_sub_other||''}" placeholder="ระบุเหตุผล..."
+              <input type="text" id="imgr_rec_sub_other" value="${escapeHTML(individualMgrFormData.rec_sub_other||'')}" placeholder="ระบุเหตุผล..."
                 style="flex:1;padding:2px 6px;border:1px solid var(--border);border-radius:4px;font-size:12px">
             </div>
           </div>
@@ -3640,17 +3988,17 @@ function renderIndividualMgrStep5(empId, selfData, competencies, behaviors) {
           <div style="display:flex;flex-direction:column;gap:6px;padding-left:20px">
             <div style="display:flex;align-items:center;gap:6px;font-size:12px">
               <span style="white-space:nowrap;font-weight:600;color:var(--text-1)">กรอกเหตุผล</span>
-              <input type="text" id="imgr_rec_sub_other2" value="${individualMgrFormData.rec_sub_other2||''}" placeholder="ระบุเหตุผล..."
+              <input type="text" id="imgr_rec_sub_other2" value="${escapeHTML(individualMgrFormData.rec_sub_other2||'')}" placeholder="ระบุเหตุผล..."
                 style="flex:1;padding:2px 6px;border:1px solid var(--border);border-radius:4px;font-size:12px">
             </div>
           </div>
         </div>
       </div>
-    </div>
+    </div>`}
 
     <!-- 3. เสนอปรับตำแหน่ง -->
     <div class="form-field">
-      <label class="field-label" style="font-weight:700">5. เสนอเพื่อการปรับตำแหน่งงาน / การขยายขอบเขตหน้าที่ (โปรดทำเครื่องหมายในช่องที่ต้องการเพียง 1 ข้อ)</label>
+      <label class="field-label" style="font-weight:700">${no.career}. ${q2 ? 'การเสนอเพื่อการปรับตำแหน่งงาน' : 'เสนอเพื่อการปรับตำแหน่งงาน'} / การขยายขอบเขตหน้าที่ (โปรดทำเครื่องหมายในช่องที่ต้องการเพียง 1 ข้อ)</label>
       <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
 
         <!-- promote — แสดง input ตำแหน่งใหม่ -->
@@ -3662,7 +4010,7 @@ function renderIndividualMgrStep5(empId, selfData, competencies, behaviors) {
           </label>
           <div id="imgr_promote_inputs" style="display:${individualMgrFormData.career==='promote'?'block':'none'};padding:0 12px 12px 12px;border-top:1px solid var(--border)">
             <div style="font-size:12px;color:var(--text-3);margin-bottom:4px;margin-top:8px">ระบุตำแหน่งใหม่</div>
-            <input type="text" id="imgr_career_position" value="${individualMgrFormData.career_position||''}" placeholder="ตำแหน่งใหม่..."
+            <input type="text" id="imgr_career_position" value="${escapeHTML(individualMgrFormData.career_position||'')}" placeholder="ตำแหน่งใหม่..."
               style="width:100%;padding:6px 10px;border:1px solid var(--border);border-radius:6px;font-size:13px">
           </div>
         </div>
@@ -3674,20 +4022,20 @@ function renderIndividualMgrStep5(empId, selfData, competencies, behaviors) {
               onclick="document.getElementById('imgr_transfer_inputs').style.display='grid';document.getElementById('imgr_promote_inputs').style.display='none'">
             เสนอโยกย้าย / เปลี่ยนแปลงตำแหน่งจากเดิม
           </label>
-          <div id="imgr_transfer_inputs" style="display:${individualMgrFormData.career==='transfer'?'grid':'none'};grid-template-columns:1fr 1fr 1fr;gap:8px;padding:0 12px 12px 12px;border-top:1px solid var(--border)">
-            <div style="margin-top:8px">
+          <div id="imgr_transfer_inputs" style="display:${individualMgrFormData.career==='transfer'?'grid':'none'};grid-template-columns:${q2?'1fr':'1fr 1fr 1fr'};gap:8px;padding:0 12px 12px 12px;border-top:1px solid var(--border)">
+            <div style="margin-top:8px;${q2?'display:none':''}">
               <div style="font-size:12px;color:var(--text-3);margin-bottom:4px">บริษัท</div>
-              <input type="text" id="imgr_career_company" value="${individualMgrFormData.career_company||''}" placeholder="บริษัท..."
+              <input type="text" id="imgr_career_company" value="${escapeHTML(individualMgrFormData.career_company||'')}" placeholder="บริษัท..."
                 style="width:100%;padding:6px 10px;border:1px solid var(--border);border-radius:6px;font-size:13px">
             </div>
-            <div style="margin-top:8px">
+            <div style="margin-top:8px;${q2?'display:none':''}">
               <div style="font-size:12px;color:var(--text-3);margin-bottom:4px">แผนก</div>
-              <input type="text" id="imgr_career_dept" value="${individualMgrFormData.career_dept||''}" placeholder="แผนก..."
+              <input type="text" id="imgr_career_dept" value="${escapeHTML(individualMgrFormData.career_dept||'')}" placeholder="แผนก..."
                 style="width:100%;padding:6px 10px;border:1px solid var(--border);border-radius:6px;font-size:13px">
             </div>
             <div style="margin-top:8px">
               <div style="font-size:12px;color:var(--text-3);margin-bottom:4px">ตำแหน่งใหม่</div>
-              <input type="text" id="imgr_career_transfer_position" value="${individualMgrFormData.career_transfer_position||''}" placeholder="ตำแหน่งใหม่..."
+              <input type="text" id="imgr_career_transfer_position" value="${escapeHTML(individualMgrFormData.career_transfer_position||'')}" placeholder="ตำแหน่งใหม่..."
                 style="width:100%;padding:6px 10px;border:1px solid var(--border);border-radius:6px;font-size:13px">
             </div>
           </div>
@@ -3709,51 +4057,72 @@ function renderIndividualMgrStep5(empId, selfData, competencies, behaviors) {
 
     <!-- 4. แผนพัฒนา -->
     <div class="form-field">
-      <label class="field-label" style="font-weight:700">6. แผนการพัฒนาและเตรียมความพร้อม (6 เดือนข้างหน้า)</label>
+      <label class="field-label" style="font-weight:700">${no.dev}. ${q2 ? 'แผนการพัฒนาและการเตรียมความพร้อม (หัวหน้างานคาดหวังให้พนักงานพัฒนาทักษะใดเพิ่มเติมในอีก 6 เดือนข้างหน้า)' : 'แผนการพัฒนาและเตรียมความพร้อม (6 เดือนข้างหน้า)'}</label>
       <textarea id="imgr_dev_plan" class="field-textarea" rows="4"
-        placeholder="ระบุแผนพัฒนาที่ชัดเจน...">${individualMgrFormData.dev_plan||''}</textarea>
+        placeholder="ระบุแผนพัฒนาที่ชัดเจน...">${escapeHTML(individualMgrFormData.dev_plan||'')}</textarea>
     </div>
   `;
 }
 
 async function submitIndividualMgrEval(empId) {
   saveIndividualMgrStepData(5);
+  const q2 = isQ2FormRound();
 
-  // ตรวจสอบว่ากรอกครบทุกข้อในส่วนที่ 5 ก่อนบันทึก
-  if (!individualMgrFormData.comment_comp?.trim()) {
+  if (q2) {
+    // รอบ 2026-Q2 — ตามฟอร์มต้นฉบับ 3 ข้อ (server ตรวจซ้ำ)
+    if (!individualMgrFormData.overall_comment?.trim()) {
+      showToast('กรุณากรอก ข้อ 1: สรุปความเห็นเกี่ยวกับภาพรวมการปฏิบัติงาน', 'error'); return;
+    }
+    if (!individualMgrFormData.career) {
+      showToast('กรุณาเลือก ข้อ 2: การเสนอเพื่อการปรับตำแหน่งงาน', 'error'); return;
+    }
+    if (individualMgrFormData.career === 'promote' && !individualMgrFormData.career_position?.trim()) {
+      showToast('กรุณาระบุตำแหน่งใหม่ (เสนอปรับเลื่อนตำแหน่ง)', 'error'); return;
+    }
+    if (individualMgrFormData.career === 'transfer' && !individualMgrFormData.career_transfer_position?.trim()) {
+      showToast('กรุณาระบุตำแหน่งใหม่ (เสนอโยกย้าย)', 'error'); return;
+    }
+    if (!individualMgrFormData.dev_plan?.trim()) {
+      showToast('กรุณากรอก ข้อ 3: แผนการพัฒนาและการเตรียมความพร้อม', 'error'); return;
+    }
+  }
+
+  // ตรวจสอบว่ากรอกครบทุกข้อในส่วนที่ 5 ก่อนบันทึก (รอบก่อน 2026-Q2)
+  if (!q2 && !individualMgrFormData.comment_comp?.trim()) {
     showToast('กรุณากรอก ข้อ 1: สรุปความเห็นด้านสมรรถนะตามตำแหน่งงาน', 'error'); return;
   }
-  if (!individualMgrFormData.comment_beh?.trim()) {
+  if (!q2 && !individualMgrFormData.comment_beh?.trim()) {
     showToast('กรุณากรอก ข้อ 2: สรุปความเห็นด้านพฤติกรรมหลัก', 'error'); return;
   }
-  if (!individualMgrFormData.overall_comment?.trim()) {
+  if (!q2 && !individualMgrFormData.overall_comment?.trim()) {
     showToast('กรุณากรอก ข้อ 3: ภาพรวมการปฏิบัติงาน', 'error'); return;
   }
-  if (!individualMgrFormData.recommendation) {
+  if (!q2 && !individualMgrFormData.recommendation) {
     showToast('กรุณาเลือก ข้อ 4: เสนอเพื่อการปรับอัตราตอบแทน', 'error'); return;
   }
-  if (individualMgrFormData.recommendation === 'merit' && !individualMgrFormData.rec_sub_other?.trim()) {
+  if (!q2 && individualMgrFormData.recommendation === 'merit' && !individualMgrFormData.rec_sub_other?.trim()) {
     showToast('กรุณากรอกเหตุผล ข้อ 4: ฝั่งเสนอปรับขึ้น', 'error'); return;
   }
-  if (individualMgrFormData.recommendation === 'hold' && !individualMgrFormData.rec_sub_other2?.trim()) {
+  if (!q2 && individualMgrFormData.recommendation === 'hold' && !individualMgrFormData.rec_sub_other2?.trim()) {
     showToast('กรุณากรอกเหตุผล ข้อ 4: ฝั่งยังไม่ปรับขึ้น', 'error'); return;
   }
-  if (!individualMgrFormData.career) {
+  if (!q2 && !individualMgrFormData.career) {
     showToast('กรุณาเลือก ข้อ 5: เสนอเพื่อการปรับตำแหน่งงาน', 'error'); return;
   }
-  if (!individualMgrFormData.dev_plan?.trim()) {
+  if (!q2 && !individualMgrFormData.dev_plan?.trim()) {
     showToast('กรุณากรอก ข้อ 6: แผนการพัฒนาและเตรียมความพร้อม', 'error'); return;
   }
 
   // คำนวณคะแนนอัตโนมัติจาก selfEval ของพนักงาน
   const selfEval = allData.selfEvals.find(s => sameId(s.employee_id, empId) && s.form_type === 'individual');
   const selfData = selfEval?.individual_data || {};
-  const realEmp  = REAL_EMPLOYEES.find(r => sameId(r.id, empId));
+  const realEmp  = REAL_EMPLOYEES.find(r => sameId(r.id, empId)) || findPerson(empId);
   const comps    = getEffectiveCompetencies(realEmp) || [];
   const behs     = getEffectiveBehaviors(realEmp);
-  const score1   = comps.reduce((sum, c) => sum + (individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0), 0);
+  // ส่วนที่ 1 เต็ม 50 (5 ข้อ ×2 / 10 ข้อ ×1) — server คำนวณซ้ำและใช้ค่าของ server เป็นค่าจริง
+  const score1   = calcIndividualScore1(comps, c => individualMgrFormData[`mgr_icomp_${c.key}`] || selfData[`icomp_${c.key}`] || 0);
   const score2   = behs.reduce((sum, b) => sum + (individualMgrFormData[`mgr_ibeh_${b.key}`] || selfData[`ibeh_${b.key}`] || 0), 0);
-  const total    = score1 + score2;
+  const total    = Math.round((score1 + score2) * 100) / 100;
 
   const payload = {
     action:      'submitManagerEval',
@@ -3772,6 +4141,8 @@ async function submitIndividualMgrEval(empId) {
     score_total: total,
     year:        getCurrentPeriod().year,
     quarter:     getCurrentPeriod().quarter,
+    form_version: q2 ? FORM_2026_Q2.version : undefined,
+    request_id:  newRequestId(),
   };
 
   showLoading(true);
@@ -4528,6 +4899,12 @@ async function renderReport() {
   // ถ้าเป็น Individual Form → ใช้ report แบบใหม่
   const realEmpR = REAL_EMPLOYEES.find(r => sameId(r.id, empId));
   const effectivePosTypeR = realEmpR?.position_type || emp.position_type || 'staff';
+  // รอบ 2026-Q2: ทุกคนใน Roster ใช้ Report แบบ Individual / ไม่อยู่ใน Roster → แจ้ง
+  if (isQ2FormRound()) {
+    if (getEffectiveCompetencies(realEmpR || emp)) { renderIndividualReport(empId, emp, realEmpR || emp); return; }
+    document.getElementById('report-content').innerHTML = notInRoundNoticeHTML(emp.name + ' ');
+    return;
+  }
   if (getEffectiveCompetencies(realEmpR) && !isAdminType(effectivePosTypeR)) {
     renderIndividualReport(empId, emp, realEmpR);
     return;
@@ -4709,17 +5086,18 @@ function renderIndividualReport(empId, emp, realEmp) {
   const indData  = selfEval?.individual_data  || {};
   const mgrData  = mgrEval?.individual_mgr_data || {};
   const gi       = mgrEval?.overall_grade ? GRADE_LIST.find(g => g.key === mgrEval.overall_grade) : null;
-  const mgrName  = allData.employees.find(e => sameId(e.id, emp.manager_id))?.name
-                || REAL_EMPLOYEES.find(r => sameId(r.id, emp.manager_id))?.name || '—';
-  const comps    = getEffectiveCompetencies(realEmp) || [];
+  // ใช้ชื่อจาก Sheets ก่อน (เหมือนเดิม) แล้วค่อย fallback — รายงานรอบเก่าจะได้เหมือนเดิมทุกตัวอักษร
+  const mgrName  = (allData.employees.find(e => sameId(e.id, evaluatorIdOf(emp))) || findPerson(evaluatorIdOf(emp)))?.name || '—';
+  const comps    = getEffectiveCompetencies(realEmp || emp) || [];
   const behaviors = getEffectiveBehaviors(realEmp);
   const score1   = mgrData.score1 ?? 0;
   const score2   = mgrData.score2 ?? 0;
   const total    = mgrData.total  ?? 0;
   // คะแนนที่พนักงานตอบเอง (ก่อนหัวหน้า override)
-  const empScore1 = comps.reduce((s, c) => s + (indData[`icomp_${c.key}`] || 0), 0);
+  const empScore1 = calcIndividualScore1(comps, c => indData[`icomp_${c.key}`] || 0);  // เต็ม 50 (5 ข้อ ×2)
   const empScore2 = behaviors.reduce((s, b) => s + (indData[`ibeh_${b.key}`] || 0), 0);
-  const empTotal  = empScore1 + empScore2;
+  const empTotal  = Math.round((empScore1 + empScore2) * 100) / 100;
+  const q2Report  = isQ2FormRound();  // รอบ 2026-Q2 ไม่มีเรื่องเงินเดือนในฟอร์ม
   const recMap   = { merit:'เสนอปรับขึ้น', hold:'ยังไม่ขึ้นเงินเดือน', pip:'ต้องพัฒนา (PIP)', promote:'เลื่อนตำแหน่ง + ขึ้นเงินเดือน', 'raise-high':'ขึ้นเงินเดือน (สูง)', raise:'ขึ้นเงินเดือน (ปกติ)' };
   const careerMap = { promote:'เสนอปรับเลื่อนตำแหน่ง', transfer:'เสนอโยกย้าย / เปลี่ยนตำแหน่ง', enrich:'เสนอขยายขอบเขตความรับผิดชอบ', maintain:'เสนอให้ปฏิบัติหน้าที่เดิมต่อไป' };
   const sCol = (s, max) => s/max >= 0.8 ? '#10B981' : s/max >= 0.6 ? 'var(--primary)' : '#F59E0B';
@@ -4943,7 +5321,7 @@ function renderIndividualReport(empId, emp, realEmp) {
   // --- TAB 4: Self-Review ---
   const tab4 = `
     <div class="form-card report-section">
-      <div class="card-header-row"><h3 class="card-section-title">ส่วนที่ 4 — ทบทวนตนเองและข้อเสนอแนะหัวหน้า</h3></div>
+      <div class="card-header-row"><h3 class="card-section-title">${q2Report ? 'ส่วนที่ 4 — ทบทวนตนเอง' : 'ส่วนที่ 4 — ทบทวนตนเองและข้อเสนอแนะหัวหน้า'}</h3></div>
       <div class="report-review-grid">
         <div class="report-review-cell">
           <div class="report-review-label">1. จุดแข็ง</div>
@@ -4978,12 +5356,12 @@ function renderIndividualReport(empId, emp, realEmp) {
             <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.07em;color:var(--text-2);margin-bottom:4px">ผลการประเมิน</div>
             <div style="font-size:24px;font-weight:800;color:${gi?.color||'var(--text-1)'}">${gi?.label||'—'}</div>
           </div>
-          <div>
+          ${q2Report ? '' : `<div>
             <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.07em;color:var(--text-2);margin-bottom:4px">ข้อเสนอแนะ</div>
             <div style="font-size:14px;font-weight:600">${recLabel}</div>
             ${(mgrData.recommendation === 'merit' && mgrData.rec_sub_other) ? `<div style="font-size:12px;color:var(--text-2);margin-top:4px">${mgrData.rec_sub_other}</div>` : ''}
             ${(mgrData.recommendation === 'hold' && mgrData.rec_sub_other2) ? `<div style="font-size:12px;color:var(--text-2);margin-top:4px">${mgrData.rec_sub_other2}</div>` : ''}
-          </div>
+          </div>`}
           ${mgrData.career ? `<div>
             <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.07em;color:var(--text-2);margin-bottom:4px">การปรับตำแหน่ง</div>
             <div style="font-size:13px;font-weight:600">${careerMap[mgrData.career]||mgrData.career}</div>
@@ -5162,6 +5540,7 @@ async function submitExecDecision(empId) {
     decision_type: decisionType,
     decision, note:document.getElementById('exec-note').value.trim(),
     year:getCurrentPeriod().year, quarter:getCurrentPeriod().quarter,
+    request_id: newRequestId(),
   };
   showLoading(true);
   try {
@@ -5169,7 +5548,7 @@ async function submitExecDecision(empId) {
     await loadAllData();
     showToast('บันทึกการตัดสินใจสำเร็จ', 'success');
     renderReport();
-  } catch { showToast('เกิดข้อผิดพลาด', 'error'); }
+  } catch (e) { showToast(e && e.code ? e.message : 'เกิดข้อผิดพลาด', 'error'); }
   finally  { showLoading(false); }
 }
 
@@ -5562,12 +5941,22 @@ function rebuildExportDept(prefix) {
 function exportPDF() {
   const grp  = document.getElementById('pdf-group-select').value;
   const dept = document.getElementById('pdf-dept-select')?.value || '';
-  const emps = allData.employees.filter(e => (e.role==='employee'||e.role==='manager') && (!grp||e.group===grp) && (!dept||e.department===dept));
+  const q2p  = isQ2FormRound();
+  const emps = allData.employees.filter(e => (e.role==='employee'||e.role==='manager') && (!grp||e.group===grp) && (!dept||e.department===dept)
+                                          && (!q2p || !!getRosterRow(e.id)));
   if (!emps.length) { showToast('ไม่มีข้อมูล', 'error'); return; }
 
+  // รอบ 2026-Q2: ใช้ Report แบบ Individual ตัวเดียวกับหน้าจอ (ทุก tab แสดงต่อกันตอนพิมพ์)
+  const reportEl = document.getElementById('report-content');
+  const renderOne = emp => {
+    if (!q2p) return buildReportHTML(emp.id);
+    const realE = REAL_EMPLOYEES.find(r => sameId(r.id, emp.id)) || emp;
+    renderIndividualReport(emp.id, emp, realE);
+    return reportEl.innerHTML;
+  };
   // สร้าง HTML ทุกคนในกลุ่ม แต่ละคนขึ้นหน้าใหม่
   const html = emps.map((emp, i) =>
-    `<div style="${i>0?'page-break-before:always':''}">${buildReportHTML(emp.id)}</div>`
+    `<div style="${i>0?'page-break-before:always':''}">${renderOne(emp)}</div>`
   ).join('');
 
   // ใส่ลงใน report-content แล้ว print
@@ -5579,7 +5968,10 @@ function exportPDF() {
 function exportExcel() {
   const grp  = document.getElementById('excel-group-select').value;
   const dept = document.getElementById('excel-dept-select')?.value || '';
-  const emps = allData.employees.filter(e => (e.role==='employee' || e.role==='manager') && (!grp||e.group===grp) && (!dept||e.department===dept));
+  const q2x  = isQ2FormRound();
+  // รอบ 2026-Q2: เฉพาะคนใน Roster
+  const emps = allData.employees.filter(e => (e.role==='employee' || e.role==='manager') && (!grp||e.group===grp) && (!dept||e.department===dept)
+                                          && (!q2x || !!getRosterRow(e.id)));
   if (!emps.length) { showToast('ไม่มีข้อมูล', 'error'); return; }
 
   const recMap = { promote:'เลื่อนตำแหน่ง+ขึ้นเงินเดือน', 'raise-high':'ขึ้นเงินเดือน(สูง)', raise:'ขึ้นเงินเดือน(ปกติ)', hold:'ยังไม่ขึ้น', pip:'ต้องพัฒนา(PIP)' };
@@ -5589,8 +5981,9 @@ function exportExcel() {
   const headers = [
     'ชื่อ', 'กลุ่ม', 'แผนก', 'ตำแหน่ง', 'ประเภท',
     'Self-Eval', 'Grade', 'Score 1/50', 'Score 2/50', 'Total/100',
-    'Recommendation', 'Director Decision', 'หมายเหตุ'
+    q2x ? 'การปรับตำแหน่ง' : 'Recommendation', 'Director Decision', 'หมายเหตุ'
   ];
+  const careerMapX = { promote:'เสนอปรับเลื่อนตำแหน่ง', transfer:'เสนอโยกย้าย', enrich:'ขยายขอบเขตความรับผิดชอบ', maintain:'ตำแหน่งเดิม' };
 
   const rows = emps.map(emp => {
     const self    = allData.selfEvals.find(s => sameId(s.employee_id, emp.id));
@@ -5598,7 +5991,8 @@ function exportExcel() {
     const exec    = allData.execDecisions.find(d => sameId(d.employee_id, emp.id));
     // คะแนน Individual Form
     const realE   = REAL_EMPLOYEES.find(r => sameId(r.id, emp.id));
-    const hasInd  = !!getEffectiveCompetencies(realE) && !isAdminType(emp.position_type||'staff');
+    const hasInd  = q2x ? !!getEffectiveCompetencies(realE || emp)
+                        : (!!getEffectiveCompetencies(realE) && !isAdminType(emp.position_type||'staff'));
     const mgrInd  = hasInd ? allData.managerEvals.find(m => sameId(m.employee_id, emp.id) && m.form_type==='individual') : null;
     const imd     = mgrInd?.individual_mgr_data || {};
     return [
@@ -5612,9 +6006,10 @@ function exportExcel() {
       hasInd ? (imd.score1 ?? '—') : '—',
       hasInd ? (imd.score2 ?? '—') : '—',
       hasInd ? (imd.total  ?? '—') : '—',
-      mgr?.recommendation ? (recMap[mgr.recommendation] || mgr.recommendation) : '—',
+      q2x ? (imd.career ? (careerMapX[imd.career] || imd.career) + (imd.career_position || imd.career_transfer_position ? ' — ' + unescapeHTML(imd.career_position || imd.career_transfer_position) : '') : '—')
+          : (mgr?.recommendation ? (recMap[mgr.recommendation] || mgr.recommendation) : '—'),
       exec?.decision  ? (recMap[exec.decision]  || exec.decision)  : '—',
-      exec?.note      || '—',
+      unescapeHTML(exec?.note || '—'),
     ];
   });
 
@@ -5629,28 +6024,111 @@ function exportExcel() {
   ];
 
   XLSX.utils.book_append_sheet(wb, ws, grp||'ทั้งหมด');
-  XLSX.writeFile(wb, `fmc-review-HR-${grp||'all'}-${new Date().toISOString().split('T')[0]}.xlsx`);
+  const px = getCurrentPeriod();
+  XLSX.writeFile(wb, `fmc-review-HR-${px.year}${px.quarter}-${grp||'all'}-${new Date().toISOString().split('T')[0]}.xlsx`);
   showToast('ดาวน์โหลด Excel สำเร็จ', 'success');
 }
 
 // ========== API ==========
-async function apiGet(params) {
-  if (APPS_SCRIPT_URL === 'YOUR_APPS_SCRIPT_URL_HERE') return mockApi(params);
-  const qs  = new URLSearchParams(params).toString();
-  const res = await fetch(`${APPS_SCRIPT_URL}?${qs}`);
+// เรียก server ครั้งเดียว — ทุกคำสั่งเป็น POST (body text/plain ไม่มี header พิเศษ → ไม่ติด CORS) + แนบ token
+// error จาก server มี code (AUTH_EXPIRED, LOCKED, ROUND_CLOSED ฯลฯ) ตามสัญญา API_CONTRACT_2026Q2.md
+async function apiCall(payload) {
+  const body = { ...payload };
+  const token = sessionStorage.getItem('fmc_token');
+  if (token && payload.action !== 'login') body.token = token;
+  const res = await fetch(APPS_SCRIPT_URL, { method:'POST', body:JSON.stringify(body) });
   const j   = await res.json();
-  if (j.error) throw new Error(j.error);
+  if (j.error) { const err = new Error(j.error); err.code = j.code || ''; throw err; }
   return j.data;
 }
 
+// เรียก server — ถ้า token หมดอายุ ให้ login ใหม่ในหน้าต่างเล็ก (ข้อมูลที่กรอกค้างไว้ไม่หาย) แล้วลองอีกครั้ง
+async function apiWithReauth(payload) {
+  try {
+    return await apiCall(payload);
+  } catch (e) {
+    const authErr = e && (e.code === 'AUTH_EXPIRED' || e.code === 'AUTH_REQUIRED');
+    if (!authErr || payload.action === 'login' || payload.action === 'logout' || !currentUser) throw e;
+    await promptReLogin();
+    return await apiCall(payload);  // request_id เดิม → server ไม่บันทึกซ้ำ
+  }
+}
+
+async function apiGet(params) {
+  if (isMockMode()) return mockApi(params);
+  return apiWithReauth(params);
+}
+
 async function apiPost(payload) {
-  if (APPS_SCRIPT_URL === 'YOUR_APPS_SCRIPT_URL_HERE') return mockApiPost(payload);
+  if (isMockMode()) return mockApiPost(payload);
+  // คำสั่งบันทึกแบบประเมินต้องมี request_id เสมอ (กันกดส่งซ้ำ) — เติมให้ถ้าโค้ดเดิมยังไม่ได้ใส่
+  const submits = ['submitSelfEval', 'submitManagerEval', 'submitExecDecision'];
+  const body = (submits.includes(payload.action) && !payload.request_id) ? { ...payload, request_id: newRequestId() } : payload;
   updateSyncStatus('กำลังบันทึก...');
-  const res = await fetch(APPS_SCRIPT_URL, { method:'POST', body:JSON.stringify(payload) });
-  const j   = await res.json();
-  if (j.error) throw new Error(j.error);
-  updateSyncStatus('บันทึกแล้ว ✓');
-  return j.data;
+  try {
+    const data = await apiWithReauth(body);
+    updateSyncStatus('บันทึกแล้ว ✓');
+    return data;
+  } catch (e) {
+    updateSyncStatus('บันทึกไม่สำเร็จ');
+    if (e && e.code === 'STALE') setTimeout(() => location.reload(), 2500);  // แบบฟอร์มเปลี่ยนเวอร์ชัน
+    if (e && e.code === 'ROUND_CLOSED') loadRoundSettings(true);
+    throw e;
+  }
+}
+
+// หน้าต่าง login ซ้ำเมื่อ token หมดอายุ — สร้างด้วย JS (ไม่ต้องแก้ index.html) ใช้ class modal เดิม
+let reLoginPromise = null;
+function promptReLogin() {
+  if (reLoginPromise) return reLoginPromise;  // หลาย request พร้อมกัน → ใช้หน้าต่างเดียว
+  reLoginPromise = new Promise((resolve, reject) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-overlay';
+    wrap.style.zIndex = '10000';
+    wrap.innerHTML = `
+      <div class="modal-card" style="max-width:380px;padding:20px 24px">
+        <h3 class="modal-title" style="margin:0 0 6px">🔒 หมดเวลาการเข้าสู่ระบบ</h3>
+        <p style="font-size:13px;color:var(--text-2);margin:0 0 14px">กรุณาใส่รหัสผ่านอีกครั้ง — ข้อมูลที่กรอกไว้ยังอยู่ครบ</p>
+        <div style="font-size:12px;color:var(--text-3);margin-bottom:4px">${escapeHTML(currentUser.name || currentUser.username || '')}</div>
+        <input type="password" class="field-input" id="relogin-password" placeholder="รหัสผ่าน" style="width:100%">
+        <div id="relogin-error" class="hidden" style="color:#B91C1C;font-size:12px;margin-top:6px"></div>
+        <div style="display:flex;justify-content:space-between;gap:8px;margin-top:16px">
+          <button class="btn-outline" id="relogin-logout">ออกจากระบบ</button>
+          <button class="btn-primary" id="relogin-submit">เข้าสู่ระบบ</button>
+        </div>
+      </div>`;
+    document.body.appendChild(wrap);
+    const pwd = wrap.querySelector('#relogin-password');
+    const errEl = wrap.querySelector('#relogin-error');
+    const close = () => { wrap.remove(); reLoginPromise = null; };
+    const submit = async () => {
+      errEl.classList.add('hidden');
+      try {
+        const res = await apiCall({ action:'login', username: currentUser.username || currentUser.id, password: pwd.value });
+        if (!res || !res.token || !res.user || !sameId(res.user.id, currentUser.id)) throw new Error('ข้อมูลไม่ถูกต้อง');
+        sessionStorage.setItem('fmc_token', res.token);
+        // ใช้ข้อมูลผู้ใช้ล่าสุดจาก server (role/group อาจเปลี่ยน) — คง competencies ที่ merge ไว้
+        Object.assign(currentUser, res.user, { _mustChangePwd: !!res.must_change_password });
+        sessionStorage.setItem('apex_user', JSON.stringify(currentUser));
+        close(); resolve();
+        // HR reset รหัสให้ → บังคับเปลี่ยนรหัสทันที (หน้าต่างเดิม)
+        if (currentUser._mustChangePwd) checkForceChangePassword();
+      } catch (e) {
+        errEl.textContent = (e && e.message) || 'รหัสผ่านไม่ถูกต้อง';
+        errEl.classList.remove('hidden');
+      }
+    };
+    wrap.querySelector('#relogin-submit').onclick = submit;
+    pwd.addEventListener('keydown', ev => { if (ev.key === 'Enter') submit(); });
+    wrap.querySelector('#relogin-logout').onclick = () => {
+      close();
+      const err = new Error('กรุณาเข้าสู่ระบบอีกครั้ง'); err.code = 'AUTH_EXPIRED';
+      reject(err);
+      logout();
+    };
+    setTimeout(() => pwd.focus(), 50);
+  });
+  return reLoginPromise;
 }
 
 // ========== MOCK API ==========
@@ -5671,6 +6149,8 @@ function mockApi(params) {
       selfEvals:     JSON.parse(localStorage.getItem('mock_selfEvals')    ||'[]'),
       managerEvals:  JSON.parse(localStorage.getItem('mock_managerEvals') ||'[]'),
       execDecisions: JSON.parse(localStorage.getItem('mock_execDecisions')||'[]'),
+      // รอบ 2026-Q2: ทดสอบในเครื่องได้โดยใส่ Roster ลง localStorage 'mock_roster' (รูปแบบเดียวกับ Roster sheet)
+      roster:        JSON.parse(localStorage.getItem('mock_roster')       ||'[]'),
     };
   }
   if (params.action === 'getSettings') {
@@ -6362,7 +6842,8 @@ function persistEmployees() {
     .filter(e => !String(e.id).startsWith('_'))
     .map(e => {
       const original = REAL_EMPLOYEES.find(r => sameId(r.id, e.id));
-      return original && original.competencies ? { ...e, competencies: original.competencies } : e;
+      const { password, ...pub } = e;  // ห้ามเก็บรหัสผ่านไว้ในเครื่อง
+      return original && original.competencies ? { ...pub, competencies: original.competencies } : pub;
     });
   localStorage.setItem('mock_employees', JSON.stringify(realOnly));
   sessionStorage.setItem('apex_data', JSON.stringify(allData));
