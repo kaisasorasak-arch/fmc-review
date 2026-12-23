@@ -1124,10 +1124,22 @@ function renderEmpDashboard() {
   document.getElementById('emp-mgr-status').textContent    = mgr ? '✓ ประเมินแล้ว' : 'รอประเมิน';
   const gradeEl = document.getElementById('emp-grade');
   if (gradeEl) gradeEl.textContent = gradeLabel;
-  document.getElementById('emp-action-title').textContent = self ? 'แก้ไข Self-Evaluation' : 'กรอก Self-Evaluation';
-  document.getElementById('emp-action-desc').textContent  = self
-    ? 'คุณกรอกแล้ว — สามารถแก้ไขได้ก่อนปิดรอบ'
-    : 'ยังไม่ได้ประเมินตัวเอง — กรุณากรอกก่อนวันสิ้นสุดรอบ';
+  // ข้อความการ์ดตามสถานะ: ยังไม่ส่ง / ส่งแล้ว (ล็อก) / HR ปลดล็อกแล้ว — ปุ่มยังเปิดหน้า self-eval เหมือนเดิม
+  const selfUnlocked = !!self && (self.is_unlocked === true || self.is_unlocked === 'true');
+  const empActionBtn = document.getElementById('emp-action-btn');
+  if (!self) {
+    document.getElementById('emp-action-title').textContent = 'กรอก Self-Evaluation';
+    document.getElementById('emp-action-desc').textContent  = 'ยังไม่ได้ประเมินตัวเอง — กรุณากรอกก่อนวันสิ้นสุดรอบ';
+    if (empActionBtn) empActionBtn.textContent = 'เริ่มประเมิน';
+  } else if (selfUnlocked) {
+    document.getElementById('emp-action-title').textContent = 'แก้ไข Self-Evaluation';
+    document.getElementById('emp-action-desc').textContent  = 'ปลดล็อกแล้ว — แก้ไขและส่งใหม่ได้';
+    if (empActionBtn) empActionBtn.textContent = 'แก้ไข Self-Eval';
+  } else {
+    document.getElementById('emp-action-title').textContent = 'ดูข้อมูลที่กรอก';
+    document.getElementById('emp-action-desc').textContent  = 'ส่งแล้ว — แก้ไขไม่ได้ หากต้องการแก้ติดต่อ HR';
+    if (empActionBtn) empActionBtn.textContent = 'ดูข้อมูลที่กรอก';
+  }
 
   // แสดงเฉพาะ Form ที่ตรงกับ position_type ของพนักงานคนนั้น
   const posType  = u.position_type || 'staff';
