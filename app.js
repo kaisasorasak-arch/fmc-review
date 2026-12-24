@@ -2776,7 +2776,8 @@ function renderIndividualStep4(readOnly, empId) {
         <textarea id="ireview_${f.key}" class="field-textarea" rows="4" placeholder="กรอกรายละเอียด..." ${readOnly?'readonly':''}>${escapeHTML(individualFormData[`ireview_${f.key}`]||'')}</textarea>
       </div>
     `).join('')}
-    <!-- ข้อที่ 4 หัวหน้างานกรอก — แสดงตลอดตาม PDF ต้นฉบับ -->
+    <!-- ข้อที่ 4 หัวหน้างานกรอก — แสดงตลอดตาม PDF ต้นฉบับ (รอบ 2026-Q2 ไม่มีในฟอร์มต้นฉบับ → ซ่อน) -->
+    ${isQ2FormRound() ? '' : `
     <div class="admin-review-block" style="border:1.5px solid ${readOnly&&supportNote?'var(--primary,#E02020)':'var(--border)'};border-radius:var(--radius);padding:14px;background:${readOnly&&supportNote?'rgba(224,32,32,0.04)':'var(--bg-2,#F9F9F9)'};margin-top:8px">
       <label class="field-label" style="font-weight:600;font-size:14px;${readOnly&&supportNote?'color:var(--primary,#E02020)':'color:var(--text-2)'}">ข้อเสนอแนะเพิ่มเติมจากหัวหน้างาน</label>
       <div style="font-size:12px;color:var(--text-3);margin-bottom:6px">(หัวหน้างานให้แนวทางการสนับสนุน เช่น การส่งเข้าคอร์สฝึกอบรม, การ Coaching รายบุคคล หรือการเปิดโอกาสให้ลองงานใหม่ๆ เพื่อปิดจุดอ่อนและส่งเสริมจุดแข็ง)</div>
@@ -2784,7 +2785,7 @@ function renderIndividualStep4(readOnly, empId) {
         ? `<div style="font-size:13px;margin-top:4px;white-space:pre-wrap;line-height:1.6;color:${supportNote?'var(--text-1)':'var(--text-3)'}${supportNote?'':'font-style:italic'}">${supportNote||'(หัวหน้างานยังไม่ได้กรอกข้อเสนอแนะ)'}</div>`
         : `<div style="font-size:12px;color:var(--text-3);font-style:italic;padding:8px 4px">หัวหน้างานจะกรอกในส่วนนี้หลังจากพนักงานส่งแบบประเมิน</div>`
       }
-    </div>
+    </div>`}
   `;
 }
 
